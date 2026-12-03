@@ -294,6 +294,11 @@ fn object_fields(root: &Value, schema: &Value, pointer: &str) -> Result<Fields, 
     let mut fields = Fields::new();
     for (json, property) in properties {
         let pointer = format!("{pointer}/properties/{json}");
+        // A property that can only be null can only be omitted, so it has no
+        // attribute; omission already expresses null.
+        if resolve(root, property, &pointer)?.get("type") == Some(&Value::from("null")) {
+            continue;
+        }
         let field = Field {
             json: json.clone(),
             shape: shape(root, property, &pointer)?,
@@ -434,9 +439,28 @@ fn convert(shape: &Shape, value: &Value, outward: bool) -> Value {
                     if !outward && omitted {
                         return None;
                     }
+                    // OpenTofu's JSON syntax reads the keys of an object under
+                    // a map block as its labels, so it has no spelling for an
+                    // empty map block; it reads an absent one as empty.
+                    if outward
+                        && matches!(field.shape, Shape::ObjectMap(_))
+                        && value.as_object().is_some_and(Map::is_empty)
+                    {
+                        return None;
+                    }
                     Some((name, convert(&field.shape, value, outward)))
                 })
                 .collect();
+            if !outward {
+                // A required map block that configuration left out is empty.
+                for field in fields.values() {
+                    if field.required && matches!(field.shape, Shape::ObjectMap(_)) {
+                        converted
+                            .entry(field.json.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                    }
+                }
+            }
             if fields
                 .get(EXTENSIONS)
                 .is_some_and(|field| field.json == OPEN)
@@ -738,6 +762,34 @@ mod tests {
         assert_eq!(from_hcl(&fields, &configured), expected);
     }
 
+    /// OpenTofu's JSON syntax reads the keys of an object under a map block as
+    /// its labels, so `{}` would be a block without a label. Configuration
+    /// leaves an empty map block out, and reading back gives a required one
+    /// its empty map, whether OpenTofu sends it as null or not at all.
+    #[test]
+    fn an_empty_map_block_is_left_out_and_a_required_one_reads_back_empty() {
+        let root = json!({
+            "type": "object",
+            "required": ["rules"],
+            "properties": {
+                "rules": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Rule"}},
+                "extra": {"type": "object", "additionalProperties": {"$ref": "#/$defs/Rule"}}
+            },
+            "$defs": {"Rule": {"type": "object", "properties": {"host": {"type": "string"}}}}
+        });
+        let fields = fields(&root, &[]).unwrap();
+        assert!(matches!(fields["rules"].shape, Shape::ObjectMap(_)));
+        assert_eq!(
+            to_hcl(&fields, &json!({"rules": {}, "extra": {}})),
+            json!({})
+        );
+        for configured in [json!({"rules": null, "extra": null}), json!({})] {
+            assert_eq!(from_hcl(&fields, &configured), json!({"rules": {}}));
+        }
+        let value = json!({"rules": {"docs": {"host": "docs.example.com"}}});
+        assert_eq!(from_hcl(&fields, &to_hcl(&fields, &value)), value);
+    }
+
     #[test]
     fn a_scalar_alternative_to_objects_is_their_value_attribute() {
         let root = json!({"type": "object", "properties": {
@@ -780,6 +832,45 @@ mod tests {
             ]}},
         });
         assert_eq!(fields(&root, &[]).unwrap()["mode"].shape, Shape::String);
+    }
+
+    /// A property that can only be null can only be omitted, so it has no
+    /// attribute; alternatives that each allow only the other's key as null,
+    /// such as one entry naming either a skill or a folder, merge into one
+    /// object whose keys are both optional.
+    #[test]
+    fn a_property_that_can_only_be_null_is_left_out() {
+        let entry = |key: &str, other: &str| {
+            json!({"type": "object", "additionalProperties": false, "required": [key], "properties": {
+                key: {"type": "string"},
+                other: {"type": "null"},
+            }})
+        };
+        let root = json!({
+            "type": "object",
+            "properties": {
+                "unused": {"type": "null"},
+                "entries": {"type": ["array", "null"], "items": {"$ref": "#/$defs/Entry"}},
+            },
+            "$defs": {"Entry": {"oneOf": [entry("skill", "folder"), entry("folder", "skill")]}},
+        });
+        let fields = fields(&root, &[]).unwrap();
+        assert!(!fields.contains_key("unused"));
+        let Shape::ObjectList(entry) = &fields["entries"].shape else {
+            panic!("entries are a list of objects")
+        };
+        assert_eq!(entry["skill"].shape, Shape::String);
+        assert_eq!(entry["folder"].shape, Shape::String);
+        assert!(!entry["skill"].required && !entry["folder"].required);
+        // OpenTofu sends each entry's unset key as null, which is omitted.
+        let configured = json!({"entries": [
+            {"folder": "/sandbox/skills", "skill": null},
+            {"folder": null, "skill": "/sandbox/review"},
+        ]});
+        assert_eq!(
+            from_hcl(&fields, &configured),
+            json!({"entries": [{"folder": "/sandbox/skills"}, {"skill": "/sandbox/review"}]})
+        );
     }
 
     /// An object whose properties the schema leaves open has no OpenTofu

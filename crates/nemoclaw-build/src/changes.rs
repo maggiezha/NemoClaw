@@ -81,6 +81,10 @@ pub struct Plan {
     pub lifecycle: Decision,
     pub images: Decision,
     pub live: Decision,
+    /// The installer checks, which build the macOS and Windows installers from
+    /// the darwin_arm64 and windows_amd64 bundles and install, upgrade, and
+    /// uninstall them on macOS and Windows runners.
+    pub installer: Decision,
 }
 impl Plan {
     pub fn full(reason: &str) -> Self {
@@ -92,8 +96,45 @@ impl Plan {
             bundle: decision.clone(),
             lifecycle: decision.clone(),
             images: decision.clone(),
-            live: decision,
+            live: decision.clone(),
+            installer: decision,
         }
+    }
+}
+
+/// Files that build or test the installers apart from the bundles they hold:
+/// each installer's tool and its sources and artwork, the code that finds the bundle
+/// from the installed CLI, and the workflows that run the installer check. A
+/// path ending in `/` names a directory. v1 pushes run the check regardless.
+pub const INSTALLER_INPUTS: [&str; 8] = [
+    "tools/release/macos-installer.rs",
+    "tools/release/macos-installer/",
+    "tools/release/windows-installer.rs",
+    "tools/release/windows-installer/",
+    "crates/nemoclaw-cli/src/deployment.rs",
+    ".github/workflows/bundle-platform.yml",
+    ".github/workflows/rust.yml",
+    ".github/workflows/validation-plan.yml",
+];
+
+fn installer(base: &str, paths: &Utf8Paths0) -> Decision {
+    let input = |path: &str| {
+        INSTALLER_INPUTS
+            .iter()
+            .any(|input| match input.strip_suffix('/') {
+                Some(directory) => path.starts_with(&format!("{directory}/")),
+                None => path == *input,
+            })
+    };
+    match paths.into_iter().find(|path| input(path.as_str())) {
+        Some(path) => Decision {
+            run: true,
+            reason: format!("{path} changed, an input of the installers"),
+        },
+        None => Decision {
+            run: false,
+            reason: format!("no installer inputs changed since {base}"),
+        },
     }
 }
 
@@ -106,8 +147,15 @@ pub fn plan(root: &Path, base: &str, worktree: bool) -> Plan {
         Workflow::Images,
         Workflow::Live,
     ];
-    match analyze_many(root, base, worktree, &workflows) {
-        Ok(decisions) => {
+    let analyzed = analyze(root, base, worktree, |base, paths, old, new| {
+        let decisions = workflows
+            .iter()
+            .map(|workflow| decide_build(root, *workflow, &[], base, paths, old, new))
+            .collect::<Result<Vec<_>>>()?;
+        Ok((decisions, installer(base, paths)))
+    });
+    match analyzed {
+        Ok((decisions, installer)) => {
             let mut decisions = decisions.into_iter();
             let mut bundle = decisions.next().unwrap();
             let lifecycle = decisions.next().unwrap();
@@ -118,12 +166,18 @@ pub fn plan(root: &Path, base: &str, worktree: bool) -> Plan {
                     run: true,
                     reason: "selected lifecycle or live checks need a fresh bundle".into(),
                 };
+            } else if !bundle.run && installer.run {
+                bundle = Decision {
+                    run: true,
+                    reason: "the selected installer checks need a fresh bundle".into(),
+                };
             }
             Plan {
                 bundle,
                 lifecycle,
                 images,
                 live,
+                installer,
             }
         }
         Err(error) => Plan::full(&format!(
@@ -162,6 +216,22 @@ pub struct CaseSelection {
     pub runners: BTreeMap<hcl_cases::Runner, Vec<String>>,
     /// The selected cases that read the NVIDIA API key.
     pub nvidia_key: Vec<String>,
+    /// Every live HCL case's document, relative to the repository root, which
+    /// the workflows bind and deploy.
+    pub documents: BTreeMap<String, String>,
+    /// For each case that a row of `examples/scenarios.md` registers, what it
+    /// covers, for reviewers: the row's Scenario text and its example.
+    pub scenarios: BTreeMap<String, Scenario>,
+}
+
+/// What a page row's case covers.
+#[derive(Serialize)]
+pub struct Scenario {
+    /// The row's Scenario text, such as "Hermes with Nemotron 3.5 Super VL on
+    /// DGX Station".
+    pub title: String,
+    /// The case's document, the row's example, relative to the repository root.
+    pub example: String,
 }
 
 /// Select the live HCL cases that the changes since the merge base of `base`
@@ -234,12 +304,26 @@ pub fn cases(root: &Path, base: Option<&str>, requested: &[String]) -> Result<Ca
             nvidia_key.push(id.clone());
         }
     }
+    let documents: BTreeMap<String, String> = ids
+        .iter()
+        .map(|id| Ok((id.clone(), hcl_cases::files(root, id)?.swap_remove(0))))
+        .collect::<Result<_>>()?;
+    let scenarios = hcl_cases::page_rows(root)?
+        .into_iter()
+        .filter(|(id, _)| ids.contains(id))
+        .map(|(id, title)| {
+            let example = documents[&id].clone();
+            (id, Scenario { title, example })
+        })
+        .collect();
     Ok(CaseSelection {
         commit,
         selected,
         cases,
         runners,
         nvidia_key,
+        documents,
+        scenarios,
     })
 }
 
@@ -270,10 +354,13 @@ fn select_cases(
         .map_err(|_| "git printed a non-UTF-8 revision")?
         .trim()
         .to_owned();
-    let owners: BTreeMap<String, &str> = ids
-        .iter()
-        .flat_map(|id| hcl_cases::files(id).map(|file| (file, id.as_str())))
-        .collect();
+    // A page row's scenario and the page itself belong to several cases.
+    let mut owners: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+    for id in ids {
+        for file in hcl_cases::files(root, id)? {
+            owners.entry(file).or_default().push(id.as_str());
+        }
+    }
     let runtimes = hcl_cases::runtimes(root)?;
     let mut ignored: Vec<String> = owners.keys().cloned().collect();
     ignored.extend(
@@ -286,9 +373,11 @@ fn select_cases(
         Ok(ids
             .iter()
             .map(|id| {
-                let own = paths
-                    .into_iter()
-                    .find(|path| owners.get(path.as_str()) == Some(&id.as_str()));
+                let own = paths.into_iter().find(|path| {
+                    owners
+                        .get(path.as_str())
+                        .is_some_and(|owners| owners.contains(&id.as_str()))
+                });
                 let directories = runtime_directories(&runtimes[id]);
                 let runtime = paths.into_iter().find(|path| {
                     directories

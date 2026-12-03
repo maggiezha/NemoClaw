@@ -159,7 +159,7 @@ fn accepted_and_omitted_native_settings_can_be_revisited() {
     assert_eq!(
         state
             .values()
-            .pointer("/spec/sandboxes/assistant/harness/config/workflow/settings/region"),
+            .pointer("/spec/sandboxes/assistant/agent/workflow/settings/region"),
         Some(&json!("east"))
     );
     assert_eq!(
@@ -181,7 +181,7 @@ fn accepted_and_omitted_native_settings_can_be_revisited() {
 fn exact_and_scope_api_guidance_use_the_same_selected_provider_policy() {
     let capabilities = Capabilities::available();
     let values: Value = serde_saphyr::from_slice(include_bytes!(
-        "../../../examples/spark/local-and-hosted.yaml"
+        "../../../examples/platforms/docker/vllm/dgx-spark/local-and-hosted.yaml"
     ))
     .unwrap();
     let api = "/spec/inferenceProviders/hosted/api";

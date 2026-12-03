@@ -223,32 +223,46 @@ fn guide(name: &str) -> &'static str {
         "Network" | "ExplicitPolicy" | "ExplicitPolicySelection" => {
             "[Sandbox policy](../security/sandbox-network.md)"
         }
+        "PolicyAuthority" | "ApfPolicyAuthority" | "InterceptorTls" => {
+            "[Letting APF author sandbox policy](../build-deploy/usage.md#letting-apf-author-sandbox-policy)"
+        }
         name if name.starts_with("Policy") => "[Sandbox policy](../security/sandbox-network.md)",
         "InlineRecipe" | "Compatibility" | "Tool" | "Resources" | "Settings" | "Compilation"
         | "Reuse" | "Manifest" | "File" => "[Inline model recipes](../agents-inference/recipes.md)",
         "ServicePlacement" | "ServicePublication" => {
             "[SSH model service](../agents-inference/remote-service.md)"
         }
-        "Service" | "Model" | "Serving" | "Memory" | "ServiceHardware" | "ServiceContainer"
-        | "ServiceIpc" | "DedicatedHardware" | "HardwareProfile" => {
+        "Service" | "Model" | "Serving" | "Memory" | "ServiceHardware" | "ServiceIpc"
+        | "DedicatedHardware" | "HardwareProfile" => {
             "[Managed models](../agents-inference/models.md)"
+        }
+        "ServiceContainer" | "ServiceUpdatePolicy" => {
+            "[Container limits and update policy](../agents-inference/inference.md#setting-container-limits-and-update-policy)"
+        }
+        "OllamaModel" | "OllamaServing" | "OllamaMemory" => {
+            "[Managed Ollama](../agents-inference/inference.md#running-managed-ollama)"
+        }
+        "ExternalOllama" | "ExternalOllamaModel" => {
+            "[External Ollama through a managed proxy](../agents-inference/inference.md#using-external-ollama-through-a-managed-proxy)"
+        }
+        "ServiceAuthentication" => {
+            "[Managed vLLM authentication](../agents-inference/inference.md#authenticating-a-managed-vllm-service)"
         }
         "InferenceProvider"
         | "InlineInferenceProvider"
         | "Inference"
         | "Route"
         | "Overrides"
-        | "OllamaProxy"
-        | "ExternalOllamaModel"
         | "InferenceApi"
         | "ReasoningEffort"
         | "AgentAuth"
         | "AuthMethod" => "[Inference configuration](../agents-inference/inference.md)",
-        "Integration" | "WebSearch" | "SearchProvider" | "Agent" | "AgentExecution"
-        | "AgentObservability" | "OtlpTracing" | "RelayTracing" | "AgentTools" | "AllowedTool"
-        | "ToolDisclosure" => "[Agent runtimes](../agents-inference/agents.md)",
+        "Integration" | "WebSearch" | "SearchProvider" | "Agent" | "AgentObservability"
+        | "OtlpTracing" | "RelayTracing" | "AllowedTool" | "ToolDisclosure" => {
+            "[Agent runtimes](../agents-inference/agents.md)"
+        }
         "ServiceExposure" | "AuthorizationMode" => {
-            "[Agent interfaces](../agents-inference/interfaces.md#expose-a-service-through-the-gateway)"
+            "[Agent interfaces](../agents-inference/interfaces.md#exposing-a-service-through-the-gateway)"
         }
         "ImagePullPolicy" => {
             "[Container image downloads](../build-deploy/usage.md#control-container-image-downloads)"
@@ -293,6 +307,28 @@ fn input_type(schema: &Value) -> String {
         .to_owned()
 }
 
+/// Whether a bound only restates the range of a 64-bit integer type, which no
+/// reader needs. A narrower type's limit can be a real bound, such as a port's
+/// 65535, and an unsigned type's minimum of 0 says that negatives are rejected.
+fn type_bound(schema: &Value, key: &str, value: &Value) -> bool {
+    let Some((low, high)) = schema["format"]
+        .as_str()
+        .filter(|format| ["int64", "uint64", "int", "uint"].contains(format))
+        .and_then(nemoclaw_sdk::config::schema::integer_range)
+    else {
+        return false;
+    };
+    let value = value
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| value.as_u64().map(i128::from));
+    match key {
+        "maximum" => value == Some(high),
+        "minimum" => low != 0 && value == Some(low),
+        _ => false,
+    }
+}
+
 fn constraints(schema: &Value) -> String {
     let mut parts = Vec::new();
     if let Some(value) = schema.get("const") {
@@ -320,7 +356,9 @@ fn constraints(schema: &Value) -> String {
         ("minProperties", "minimum entries"),
         ("maxProperties", "maximum entries"),
     ] {
-        if let Some(value) = schema.get(key) {
+        if let Some(value) = schema.get(key)
+            && !type_bound(schema, key, value)
+        {
             parts.push(format!("{label} {value}"));
         }
     }
@@ -443,6 +481,33 @@ mod tests {
     }
 
     #[test]
+    fn reference_states_bounds_that_depend_on_another_field_being_present() {
+        let input = schema(
+            json!({"memory":{"description":"Memory settings.", "$ref":"#/$defs/Memory"}}),
+            json!({"Memory":{"type":"object", "description":"Memory limits.",
+                "properties":{
+                    "utilization":{"type":"number", "description":"A share of the device."},
+                    "cache":{"type":"integer", "description":"Cache size."}},
+                "allOf":[{"if":{"required":["utilization"]},
+                    "then":{"properties":{"cache":{"const":0}}},
+                    "else":{"properties":{"cache":{"minimum":4, "maximum":12}}}}]}}),
+        );
+        let markdown = render_reference(&input).unwrap();
+        let rule = markdown
+            .lines()
+            .find(|line| line.contains("`utilization`") && line.contains("`cache`"))
+            .unwrap_or_else(|| panic!("no rule ties cache to utilization:\n{markdown}"));
+        let (then, otherwise) = rule
+            .split_once("Otherwise")
+            .unwrap_or_else(|| panic!("the rule omits the bounds without utilization: {rule}"));
+        assert!(then.contains('0'), "{rule}");
+        assert!(
+            otherwise.contains('4') && otherwise.contains("12"),
+            "{rule}"
+        );
+    }
+
+    #[test]
     fn equivalent_alternative_types_do_not_repeat_or_invent_constraints() {
         assert_eq!(
             input_type(
@@ -451,6 +516,28 @@ mod tests {
             "string"
         );
         assert!(constraints(&json!({"oneOf":[{"type":"object"},{"type":"array"}]})).is_empty());
+    }
+
+    #[test]
+    fn only_64_bit_type_limits_are_left_out_of_constraints() {
+        assert_eq!(
+            constraints(
+                &json!({"type":"integer", "format":"uint64", "minimum":0, "maximum":u64::MAX})
+            ),
+            "minimum 0"
+        );
+        assert_eq!(
+            constraints(
+                &json!({"type":"integer", "format":"int64", "minimum":i64::MIN, "maximum":12})
+            ),
+            "maximum 12"
+        );
+        assert_eq!(
+            constraints(
+                &json!({"type":"integer", "format":"uint16", "minimum":1024, "maximum":u16::MAX})
+            ),
+            "minimum 1024; maximum 65535"
+        );
     }
 
     #[test]

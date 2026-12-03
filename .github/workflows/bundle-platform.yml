@@ -30,17 +30,32 @@ on:
         description: Run contract and integration tests when their inputs are affected.
         type: boolean
         default: true
+      unit:
+        description: >-
+          Check formatting, lints, and the schema, and run the unit tests; a run that
+          builds the bundle and test executables only for live cases skips them.
+        type: boolean
+        default: true
       partitions:
         description: JSON list of the contract and integration partitions, each {layer, shard, shards}.
         type: string
+        # Three integration partitions: each tofu test scenario that the CLI's
+        # compile command can write runs twice, against its graph and its HCL.
         default: >-
           [{"layer": "contract", "shard": 1, "shards": 1},
-          {"layer": "integration", "shard": 1, "shards": 2},
-          {"layer": "integration", "shard": 2, "shards": 2}]
+          {"layer": "integration", "shard": 1, "shards": 3},
+          {"layer": "integration", "shard": 2, "shards": 3},
+          {"layer": "integration", "shard": 3, "shards": 3}]
       e2e:
-        description: Run the Docker and Kubernetes live suites, which need a Linux runner.
+        description: >-
+          Archive the live test executables and run the selected live suites and HCL
+          cases, which need a Linux runner.
         type: boolean
         default: false
+      live-suites:
+        description: With e2e, run the Docker and Kubernetes live suites.
+        type: boolean
+        default: true
       live-images-commit:
         description: A v1 commit whose pushed images the live suites pull instead of building, or empty to build them.
         type: string
@@ -57,10 +72,44 @@ on:
         description: The validation plan's live HCL case selection, by where each case runs; required with e2e.
         type: string
         default: ""
-      save-cache:
-        description: Write the shared Rust caches on v1; a self-hosted runner's experiment only reads them.
+      hcl-target:
+        description: With hcl-gpu, Live / HCL's hardware target, which runs on this platform.
+        type: string
+        default: rtx-pro-6000
+      hcl-hosted:
+        description: With hcl-gpu, also run the hosted cases in Live / HCL.
         type: boolean
-        default: true
+        default: false
+      hcl-jobs:
+        description: With hcl-gpu, comma-separated case IDs on the target, or empty for every selected case.
+        type: string
+        default: ""
+      split-bundle:
+        description: >-
+          Compile the bundle's executables in three parts on separate runners, and
+          assemble them on a fourth, which shortens the bundle job where one runner
+          compiles them slowly.
+        type: boolean
+        default: false
+      installer:
+        description: >-
+          Test the platform's installer: build it from the bundle, then install,
+          upgrade, and uninstall it. On darwin_arm64, also check that unsupported
+          Macs refuse it; on windows_amd64, that a failed upgrade restores the
+          installed release and that an older installer doesn't replace it.
+        type: boolean
+        default: false
+    # The caller reports the macOS and Windows suites' timings from these.
+    outputs:
+      lifecycle-artifact:
+        description: The lifecycle artifacts' common name prefix, or empty when the build job uploaded none.
+        value: ${{ jobs.build.outputs.artifact }}
+      bundle-artifact:
+        description: The bundle artifact's name, or empty when the bundle job uploaded none.
+        value: ${{ jobs.bundle.outputs.artifact }}
+      partitions:
+        description: The contract and integration partitions, as given.
+        value: ${{ inputs.partitions }}
 # The live suites read the per-commit image package for images to reuse.
 permissions:
   contents: read
@@ -72,12 +121,16 @@ env:
   TEST_PLATFORM: ${{ inputs.platform }}
   CARGO_INCREMENTAL: "0"
 # Each job's name starts with its test layer: Unit, Contract, Integration, or
-# E2E. Unit build and test, and Build bundle, run in parallel on separate
-# runners; the contract, integration, and live jobs start when both have
-# uploaded their artifacts. Artifact names carry the run attempt, and consumers
+# E2E. Unit build and test, Unit tests 2 of 2, Build bundle, and on Linux E2E
+# build images run in parallel on separate runners; the contract, integration, and live jobs start
+# when the ones they read have uploaded their artifacts. With split-bundle, the
+# other Build bundle jobs compile the bundle's executables in parallel, and
+# Build bundle assembles them. Artifact names carry the run attempt, and consumers
 # read them from the producers' outputs, so rerunning a failed shard reuses an
-# earlier attempt's artifacts. The caller's Test / PLATFORM check requires every
-# job here that runs; a job the plan does not select is skipped.
+# earlier attempt's artifacts. With installer, the platform's installer jobs
+# start when Build bundle finishes, beside the contract and integration tests.
+# The caller's Test / PLATFORM check requires every job here that runs; a job
+# the plan does not select is skipped.
 jobs:
   build:
     name: Unit build and test
@@ -92,10 +145,11 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           platform: ${{ inputs.platform }}
-          save-cache: ${{ inputs.save-cache }}
       - name: Check formatting
+        if: inputs.unit
         run: cargo ci fmt
       - name: Lint Rust
+        if: inputs.unit
         run: cargo ci clippy
       - name: Clear cached build timings
         id: timings
@@ -115,19 +169,28 @@ jobs:
       # that took up to 5.5 s on some hosted runners. Reading them here keeps
       # that out of the tests' time limits. Without Docker, the tests skip.
       - name: Load Docker Buildx from disk
-        if: runner.os == 'Linux'
+        if: inputs.unit && runner.os == 'Linux'
         run: docker buildx version || true
+      # The unit tests' first partition, with the doctests; Unit tests 2 of 2
+      # runs the other.
+      - name: Set up Python for image source-retention tests
+        if: inputs.unit && runner.os != 'Windows'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
       - name: Run tests
-        run: cargo ci test
+        if: inputs.unit
+        run: cargo ci test --partition slice:1/2
       - name: Upload test timings
-        if: always()
+        if: always() && inputs.unit
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: test-${{ inputs.platform }}-${{ github.run_attempt }}
+          name: test-${{ inputs.platform }}-1-${{ github.run_attempt }}
           path: target/nextest/ci/test.xml
           if-no-files-found: ignore
           retention-days: 14
       - name: Check generated configuration schema and reference
+        if: inputs.unit
         run: cargo ci schema
       - name: Archive lifecycle executables and inputs
         if: inputs.lifecycle || inputs.e2e
@@ -179,10 +242,151 @@ jobs:
           compression-level: 1
           retention-days: 1
           if-no-files-found: error
+      # The HCL case jobs run only the e2e test executable.
+      - name: Upload the e2e test executable
+        if: inputs.e2e
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.identity.outputs.artifact }}-e2e
+          path: .build/ci/e2e
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  # The unit tests' second partition, on its own runner. The suite keeps the
+  # hosted runners' few vCPUs busy, so each partition takes about half its
+  # time and stays within its budget on slower runners. This job compiles the
+  # test executables from the same dependency cache as the build job, without
+  # that job's format and lint checks, so it finishes before the build job.
+  unit:
+    name: Unit tests 2 of 2
+    if: inputs.unit
+    runs-on: ${{ inputs.build-runner || inputs.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          platform: ${{ inputs.platform }}
+      # As in the build job: keep reading Docker from disk out of the tests' time.
+      - name: Load Docker Buildx from disk
+        if: runner.os == 'Linux'
+        run: docker buildx version || true
+      - name: Set up Python for image source-retention tests
+        if: runner.os != 'Windows'
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.14"
+      - name: Run tests
+        run: cargo ci test --partition slice:2/2
+      - name: Upload test timings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-${{ inputs.platform }}-2-${{ github.run_attempt }}
+          path: target/nextest/ci/test.xml
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # Each part compiles some of the bundle's release executables, with the
+  # features of the whole bundle, so every part reuses the bundle cache. Every
+  # part compiles the SDK, but the parts' dependency chains then take about as
+  # long as each other, shorter than one runner compiling them all. The CLI part
+  # also builds the debug build tool that assembles the bundle. All parts
+  # restore and may save the bundle cache: on a new cache key, the first part to
+  # save writes it, and the others rebuild the dependencies that only they
+  # changed until the key changes again.
+  bundle-part:
+    name: Build bundle ${{ matrix.name }}
+    if: inputs.split-bundle && (inputs.bundle || inputs.lifecycle || inputs.e2e)
+    runs-on: ${{ inputs.build-runner || inputs.runner }}
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - part: cli
+            name: CLI
+            executables: nemoclaw
+          - part: nemoclaw-provider
+            name: NemoClaw providers
+            executables: terraform-provider-vllm,terraform-provider-ollama,terraform-provider-host
+          - part: openshell-provider
+            name: OpenShell and Fabric providers
+            executables: terraform-provider-openshell,terraform-provider-fabric
+    outputs:
+      artifact: ${{ steps.identity.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The bundle's version names the version tags that HEAD reaches,
+          # which need the commits but not their trees.
+          fetch-depth: 0
+          filter: tree:0
+      - uses: ./.github/actions/setup-rust
+        with:
+          platform: ${{ inputs.platform }}
+          cache-prefix: native-bundle-v4
+      - name: Clear cached build timings
+        id: timings
+        run: rm -rf target/cargo-timings
+      - name: Build release executables
+        env:
+          EXECUTABLES: ${{ matrix.executables }}
+        run: cargo ci bundle --executables "$EXECUTABLES"
+      # As cargo ci bundle builds it, without debug data.
+      - name: Build the build tool
+        if: matrix.part == 'cli'
+        env:
+          CARGO_PROFILE_DEV_DEBUG: "0"
+        run: cargo build --locked --package nemoclaw-build
+      - name: Upload release build timings
+        if: always() && steps.timings.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-bundle-${{ inputs.platform }}-${{ matrix.part }}-${{ github.run_attempt }}
+          path: target/cargo-timings/*.html
+          if-no-files-found: ignore
+          retention-days: 14
+      # Tar preserves the executable permissions that artifact transfer drops.
+      - name: Pack executables
+        env:
+          PART: ${{ matrix.part }}
+          EXECUTABLES: ${{ matrix.executables }}
+        run: |
+          extension=
+          if [ "$RUNNER_OS" = Windows ]; then extension=.exe; fi
+          files=()
+          for name in ${EXECUTABLES//,/ }; do
+            files+=(target/*/release/"$name$extension")
+          done
+          # The CLI's part also brings the build tool and the version compiled into the CLI.
+          if [ "$PART" = cli ]; then files+=("target/debug/nemoclaw-build$extension" target/bundle-version); fi
+          mkdir -p .build/ci
+          tar -cf ".build/ci/bundle-$PART.tar" "${files[@]}"
+      # Every part writes the same name prefix, which the bundle job reads.
+      - name: Identify executables artifact
+        id: identity
+        run: echo "artifact=bundle-part-${TEST_PLATFORM}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - name: Upload executables
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.identity.outputs.artifact }}-${{ matrix.part }}
+          path: .build/ci/bundle-${{ matrix.part }}.tar
+          include-hidden-files: true
+          compression-level: 1
+          retention-days: 1
+          if-no-files-found: error
 
   bundle:
     name: Build bundle
-    if: inputs.bundle || inputs.lifecycle || inputs.e2e
+    needs: bundle-part
+    # Without split-bundle, the parts are skipped and this job compiles.
+    if: >-
+      ${{ !cancelled() && (inputs.bundle || inputs.lifecycle || inputs.e2e)
+      && needs.bundle-part.result == (inputs.split-bundle && 'success' || 'skipped') }}
     runs-on: ${{ inputs.build-runner || inputs.runner }}
     timeout-minutes: 60
     outputs:
@@ -191,18 +395,39 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The bundle's version names the version tags that HEAD reaches,
+          # which need the commits but not their trees.
+          fetch-depth: 0
+          filter: tree:0
       # A separate cache: the bundle's release dependencies and the debug build
       # tool that assembles it, which the test job's cache does not hold together.
       - uses: ./.github/actions/setup-rust
+        if: ${{ !inputs.split-bundle }}
         with:
           platform: ${{ inputs.platform }}
           cache-prefix: native-bundle-v4
-          save-cache: ${{ inputs.save-cache }}
       - name: Clear cached build timings
+        if: ${{ !inputs.split-bundle }}
         id: timings
         run: rm -rf target/cargo-timings
       - name: Build and verify bundle
+        if: ${{ !inputs.split-bundle }}
         run: cargo ci bundle
+      - name: Download the compiled executables
+        if: inputs.split-bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ needs.bundle-part.outputs.artifact }}-*
+          path: .build/ci
+          merge-multiple: true
+      # Assembly compiles nothing, so this job needs no Rust setup.
+      - name: Assemble and verify bundle
+        if: inputs.split-bundle
+        run: |
+          for part in .build/ci/bundle-*.tar; do tar -xf "$part"; done
+          tool=target/debug/nemoclaw-build
+          if [ "$RUNNER_OS" = Windows ]; then tool="$tool.exe"; fi
+          "$tool" bundle --platform "$TEST_PLATFORM" --prebuilt
       - name: Check that the bundle runs on glibc ${{ inputs.glibc }}
         if: inputs.glibc != ''
         env:
@@ -224,6 +449,8 @@ jobs:
       - name: Identify bundle artifact
         id: identity
         run: echo "artifact=bundle-${TEST_PLATFORM}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      # Release / Stage attaches the bundles of a tag's push or manual run to
+      # the tag's release, so they stay for a week.
       - name: Upload bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -231,13 +458,141 @@ jobs:
           path: .build/ci/bundle.tar
           include-hidden-files: true
           compression-level: 1
-          retention-days: 1
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 7 }}
           if-no-files-found: error
+
+  # The macOS installer tests in tools/release/macos-installer.rs: its unit
+  # tests, then a build from this run's bundle that is installed, upgraded with
+  # a second build, and uninstalled, as root on this disposable runner. They
+  # run beside the contract and integration tests.
+  installer:
+    name: Installer
+    needs: bundle
+    if: ${{ !cancelled() && inputs.installer && inputs.platform == 'darwin_arm64' && needs.bundle.result == 'success' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.bundle.outputs.artifact }}
+          path: .build/ci
+      - name: Extract the bundle
+        run: tar -xf .build/ci/bundle.tar
+      - name: Build, install, upgrade, and uninstall the installer
+        env:
+          NEMOCLAW_INSTALLER_BUNDLE: ${{ github.workspace }}/dist/darwin_arm64
+        run: |
+          rustc --edition=2021 -D warnings --test tools/release/macos-installer.rs -o "$RUNNER_TEMP/installer-tests"
+          "$RUNNER_TEMP/installer-tests" --include-ignored --test-threads 1 --skip an_unsupported_mac --nocapture
+
+  # An Intel Mac and a Mac older than the installer's minimum macOS must refuse
+  # it with its reason. Hosted runners with Apple silicon start at macOS 15, so
+  # there the test raises the minimum above the runner's macOS. It builds the
+  # installer from a stand-in bundle, so these jobs start at once.
+  installer-refusal:
+    name: Installer refusal on ${{ matrix.mac }}
+    if: inputs.installer && inputs.platform == 'darwin_arm64'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mac: Intel
+            runner: macos-15-intel
+          - mac: an older macOS
+            runner: macos-15
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run the installer on an unsupported Mac
+        run: |
+          rustc --edition=2021 -D warnings --test tools/release/macos-installer.rs -o "$RUNNER_TEMP/installer-tests"
+          "$RUNNER_TEMP/installer-tests" --ignored --exact tests::an_unsupported_mac_refuses_the_installer_and_says_why --nocapture
+
+  # Builds the Windows installer from this run's bundle with WiX Toolset, as
+  # Release / Stage does from the signed bundle, and installs it for the
+  # runner's user: first an older build with a file the bundle lacks, then
+  # a failing upgrade, whose rollback must restore the older build, then this
+  # one successfully, then the older one again, which it must refuse; then it
+  # uninstalls. See tools/release/windows-installer/README.md.
+  windows-installer:
+    name: E2E installer
+    needs: bundle
+    if: ${{ !cancelled() && inputs.installer && inputs.platform == 'windows_amd64' && needs.bundle.result == 'success' }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      WIX_VERSION: 5.0.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.bundle.outputs.artifact }}
+          path: .build/ci
+      - name: Install WiX Toolset
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet tool install --global wix --version $env:WIX_VERSION
+          $tools = Join-Path $env:USERPROFILE .dotnet\tools
+          Add-Content $env:GITHUB_PATH $tools
+          & (Join-Path $tools wix.exe) extension add --global "WixToolset.UI.wixext/$env:WIX_VERSION"
+      - name: Check and compile the installer tools
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustfmt --edition 2021 --check tools/release/windows-installer.rs tools/release/windows-installer/e2e.rs
+          $tools = @{ 'windows-installer' = 'tools/release/windows-installer.rs'; 'windows-installer-e2e' = 'tools/release/windows-installer/e2e.rs' }
+          foreach ($name in $tools.Keys) {
+            rustc --edition=2021 -D warnings --test $tools[$name] -o "$env:RUNNER_TEMP/$name-tests.exe"
+            & "$env:RUNNER_TEMP/$name-tests.exe"
+            rustc --edition=2021 -D warnings $tools[$name] -o "$env:RUNNER_TEMP/$name.exe"
+          }
+      - name: Build the installer and an older one
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          tar -xf .build/ci/bundle.tar
+          $older = Join-Path $env:RUNNER_TEMP older-bundle
+          Copy-Item -Recurse "dist/$env:TEST_PLATFORM" $older
+          New-Item -ItemType Directory "$older/retired" | Out-Null
+          Set-Content "$older/retired/only-in-older.txt" 'Only the older build installs this file.'
+          $helper = "$env:RUNNER_TEMP/windows-installer.exe"
+          # The release's high compression takes over a minute here and installs
+          # the same files, so these builds use faster levels.
+          & $helper build --bundle $older --version 0.0.1 --compression none --output "$env:RUNNER_TEMP/msi/older.msi"
+          & $helper build --bundle "dist/$env:TEST_PLATFORM" --compression mszip --output "$env:RUNNER_TEMP/msi/nemoclaw.msi"
+      - name: Install, upgrade, downgrade, and uninstall
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content -Raw "dist/$env:TEST_PLATFORM/manifest.json" | ConvertFrom-Json).Version
+          $msiVersion = & "$env:RUNNER_TEMP/windows-installer.exe" version $version
+          & "$env:RUNNER_TEMP/windows-installer-e2e.exe" --older "$env:RUNNER_TEMP/msi/older.msi" `
+            --current "$env:RUNNER_TEMP/msi/nemoclaw.msi" --version $version --msi-version $msiVersion `
+            --stale 'retired\only-in-older.txt' --logs "$env:RUNNER_TEMP/installer-logs"
+      - name: Upload the installer logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: installer-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/installer-logs
+          retention-days: 7
+          if-no-files-found: ignore
 
   tests:
     name: ${{ matrix.layer == 'contract' && 'Contract' || 'Integration' }} tests ${{ matrix.shard }} of ${{ matrix.shards }}
-    # The bundle job runs whenever contract and integration tests do.
-    if: inputs.lifecycle && needs.bundle.result == 'success'
+    # The bundle job runs whenever contract and integration tests do. Without
+    # a status function, a skipped bundle part would skip these jobs too.
+    if: >-
+      ${{ !cancelled() && inputs.lifecycle && needs.build.result == 'success'
+      && needs.bundle.result == 'success' }}
     needs: [build, bundle]
     strategy:
       fail-fast: false
@@ -314,12 +669,13 @@ jobs:
   # Each partition reports and enforces its own budget; this job reports each
   # layer's whole suite in its summary, from the partitions' uploaded timings,
   # including failed partitions'. A test binary's tests span partitions, so this
-  # job enforces the binary budgets: on Linux, a binary over its budget fails
-  # the platform's Test check.
+  # job enforces the binary budgets: a binary over its budget fails the
+  # platform's Test check. Only Linux enforces them, so only Linux runs this
+  # job; the caller reports the other platforms' suites outside their checks.
   timing:
     name: ${{ matrix.layer == 'contract' && 'Contract' || 'Integration' }} timing report
     needs: [build, tests]
-    if: ${{ !cancelled() && needs.build.result == 'success' && needs.tests.result != 'skipped' }}
+    if: ${{ !cancelled() && startsWith(inputs.platform, 'linux_') && needs.build.result == 'success' && needs.tests.result != 'skipped' }}
     strategy:
       fail-fast: false
       matrix:
@@ -347,26 +703,106 @@ jobs:
           PARTITIONS: ${{ inputs.partitions }}
         run: |
           tool=.build/ci/nemoclaw-build
-          if [ "$RUNNER_OS" = Windows ]; then tool="$tool.exe"; fi
           tar -xf .build/ci/lifecycle-inputs.tar "$tool"
           shards=$(jq -c --arg layer "$LAYER" '[.[] | select(.layer == $layer) | .shard]' <<< "$PARTITIONS")
           "$tool" suite-timing "$LAYER" .build/ci/timings --platform "$TEST_PLATFORM" --shards "$shards"
 
+  # The live suites' images, built once per platform alongside the build and
+  # bundle jobs: the build reads neither job's artifacts, so it starts with them
+  # instead of after both. The live jobs load these images instead of building
+  # their own. When
+  # no image input changed since a v1 commit that pushed them, the live jobs
+  # pull that commit's images instead. The builds reuse the layers that v1's
+  # last build saved to the Actions cache for unchanged image inputs.
+  live-images:
+    name: E2E build images
+    # Only the live suites and HCL cases load them.
+    if: inputs.e2e && inputs.live-images-commit == '' && (inputs.live-suites || inputs.hcl || inputs.hcl-gpu)
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.identity.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          platform: ${{ inputs.platform }}
+          save-cache: "false"
+      # The image builds' pinned sources, as CI / Images saved them.
+      - name: Restore the verified image sources
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/downloads
+          key: image-sources-v1-${{ hashFiles('versions.json') }}
+      - uses: ./.github/actions/containerd-store
+      # Buildx reads the Actions cache service from these variables, which
+      # GitHub passes to actions but not to run steps.
+      - name: Expose the Actions cache to Buildx
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            for (const name of ["ACTIONS_CACHE_SERVICE_V2", "ACTIONS_CACHE_URL", "ACTIONS_RESULTS_URL", "ACTIONS_RUNTIME_TOKEN"]) {
+              if (process.env[name]) core.exportVariable(name, process.env[name]);
+            }
+      - name: Build and save the live images
+        env:
+          # Like the Rust caches, only v1 saves image layers; pull requests
+          # into v1 read them.
+          NEMOCLAW_SAVE_GHA_CACHE: ${{ github.ref == 'refs/heads/v1' }}
+        run: cargo ci live-images
+      - name: Identify live images artifact
+        id: identity
+        run: echo "artifact=live-images-${TEST_PLATFORM}-${GITHUB_SHA}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+      - name: Upload live images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.identity.outputs.artifact }}
+          path: .build/ci/live-images.tar.zst
+          include-hidden-files: true
+          # Already zstd-compressed.
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+      # The GPU runner downloads artifacts slowly, so the GPU HCL cases that run
+      # only OpenClaw download its image alone, about a third smaller.
+      - name: Upload the OpenClaw live image
+        if: inputs.hcl-gpu
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.identity.outputs.artifact }}-openclaw
+          path: .build/ci/live-images-openclaw.tar.zst
+          include-hidden-files: true
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
   # The Docker and Kubernetes live suites and the HCL E2E cases, from this
-  # platform's test archive and bundle.
+  # platform's test archive, bundle, and live images, or in place of the live
+  # images, a v1 commit's pushed images when the plan names one.
   e2e:
     name: E2E
-    needs: [build, bundle]
-    if: ${{ !cancelled() && inputs.e2e && needs.build.result == 'success' && needs.bundle.result == 'success' }}
+    needs: [build, bundle, live-images]
+    if: >-
+      ${{ !cancelled() && inputs.e2e && (inputs.live-suites || inputs.hcl || inputs.hcl-gpu) &&
+      needs.build.result == 'success' && needs.bundle.result == 'success' &&
+      (needs.live-images.result == 'success' ||
+      (needs.live-images.result == 'skipped' && inputs.live-images-commit != '')) }}
     uses: ./.github/workflows/e2e-platform.yml
     with:
       runner: ${{ inputs.runner }}
       platform: ${{ inputs.platform }}
       tests: ${{ needs.build.outputs.artifact }}
       bundle: ${{ needs.bundle.outputs.artifact }}
+      images: ${{ needs.live-images.outputs.artifact }}
       live-images-commit: ${{ inputs.live-images-commit }}
       hcl: ${{ inputs.hcl }}
       hcl-gpu: ${{ inputs.hcl-gpu }}
       hcl-cases: ${{ inputs.hcl-cases }}
+      live-suites: ${{ inputs.live-suites }}
+      hcl-target: ${{ inputs.hcl-target }}
+      hcl-hosted: ${{ inputs.hcl-hosted }}
+      hcl-jobs: ${{ inputs.hcl-jobs }}
     # The HCL cases read NVIDIA_API_KEY.
     secrets: inherit

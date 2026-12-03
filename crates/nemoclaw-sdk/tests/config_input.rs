@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use nemoclaw_sdk::config::{DEFAULT_AGENT_IMAGE, DEFAULT_GATEWAY_IMAGE, Document};
+use nemoclaw_sdk::config::{DEFAULT_GATEWAY_IMAGE, Document};
 use serde_json::{Value, json};
 
 fn input(name: &str) -> Value {
@@ -12,45 +12,35 @@ fn parse(value: &Value) -> Result<Document, nemoclaw_sdk::config::ConfigError> {
     Document::parse(value.to_string().as_bytes())
 }
 
+/// No published agent image exists to default to, so a document that omits
+/// the image would validate and then fail in the engine's pull, after the
+/// gateway exists. Every runtime therefore rejects it up front and points at
+/// the instructions for building one.
 #[test]
-fn omitted_image_uses_the_pin_for_the_selected_harness() {
-    let mut openclaw = input("fabric-openclaw.yaml");
-    openclaw["spec"]["sandboxes"]["assistant"]
-        .as_object_mut()
-        .unwrap()
-        .remove("image");
-    assert_eq!(
-        parse(&openclaw).unwrap().spec.sandboxes["assistant"]
-            .image
-            .ref_,
-        DEFAULT_AGENT_IMAGE
-    );
-
-    let mut hermes = input("managed-hermes.yaml");
-    hermes["spec"]["sandboxes"]["assistant"]
-        .as_object_mut()
-        .unwrap()
-        .remove("image");
-    assert_eq!(
-        parse(&hermes).unwrap().spec.sandboxes["assistant"]
-            .image
-            .ref_,
-        DEFAULT_AGENT_IMAGE
-    );
-
-    let harness = hermes["spec"]["sandboxes"]["assistant"]
-        .as_object_mut()
-        .unwrap()
-        .remove("harness")
-        .unwrap();
-    hermes["spec"]["harnesses"]["assistant"] = harness;
-    hermes["spec"]["sandboxes"]["assistant"]["harnessRef"] = json!("assistant");
-    assert_eq!(
-        parse(&hermes).unwrap().spec.sandboxes["assistant"]
-            .image
-            .ref_,
-        DEFAULT_AGENT_IMAGE
-    );
+fn omitted_or_empty_image_is_rejected_on_every_runtime() {
+    for name in [
+        "agents/fabric-openclaw.yaml",
+        "platforms/podman/managed-podman.yaml",
+    ] {
+        for image in [None, Some(json!({})), Some(json!({"ref": ""}))] {
+            let mut document = input(name);
+            let sandbox = document["spec"]["sandboxes"]["assistant"]
+                .as_object_mut()
+                .unwrap();
+            match image {
+                Some(image) => sandbox.insert("image".into(), image),
+                None => sandbox.remove("image"),
+            };
+            let error = parse(&document).unwrap_err().to_string();
+            assert!(
+                error.contains("spec.sandboxes.assistant")
+                    && error
+                        .contains("image.ref must name an agent image pinned by a SHA-256 digest")
+                    && error.contains("docs/build-deploy/build.md#building-agent-images"),
+                "{name}: {error}"
+            );
+        }
+    }
 }
 
 /// The SDK pins the managed gateway image, so neither a defaulted document nor
@@ -58,9 +48,9 @@ fn omitted_image_uses_the_pin_for_the_selected_harness() {
 #[test]
 fn defaulted_and_exported_documents_name_no_gateway_image() {
     for name in [
-        "spark/vllm.yaml",
-        "managed-ollama.yaml",
-        "managed-podman.yaml",
+        "platforms/docker/vllm/dgx-spark/vllm.yaml",
+        "platforms/docker/ollama/dgx-spark/managed-ollama.yaml",
+        "platforms/podman/managed-podman.yaml",
     ] {
         let document = parse(&input(name)).unwrap();
         let defaulted = serde_json::to_value(&document).unwrap();
@@ -76,7 +66,7 @@ fn defaulted_and_exported_documents_name_no_gateway_image() {
 
 #[test]
 fn application_references_do_not_enable_yaml_anchors_aliases_or_merges() {
-    let original = include_str!("../../../examples/fabric-openclaw.yaml");
+    let original = include_str!("../../../examples/agents/fabric-openclaw.yaml");
     for replacement in [
         "metadata: &metadata",
         "metadata: *metadata",
@@ -90,13 +80,13 @@ fn application_references_do_not_enable_yaml_anchors_aliases_or_merges() {
 #[test]
 fn omitted_empty_and_zero_values_produce_the_same_defaults() {
     let mut omitted = input("../crates/nemoclaw-sdk/tests/fixtures/config/inline-recipe.yaml");
-    for key in ["endpoint", "engine", "networkCIDR"] {
-        omitted["spec"]["gateway"]
+    for key in ["port", "engine", "networkCIDR"] {
+        omitted["spec"]["gateway"]["target"]["docker"]
             .as_object_mut()
             .unwrap()
             .remove(key);
     }
-    for key in ["image", "runtime", "network"] {
+    for key in ["runtime", "network"] {
         omitted["spec"]["sandboxes"]["assistant"]
             .as_object_mut()
             .unwrap()
@@ -110,11 +100,10 @@ fn omitted_empty_and_zero_values_produce_the_same_defaults() {
     }
     let expected = parse(&omitted).unwrap();
     let mut explicit = omitted.clone();
-    for key in ["endpoint", "engine", "networkCIDR"] {
-        explicit["spec"]["gateway"][key] = json!("");
+    for key in ["engine", "networkCIDR"] {
+        explicit["spec"]["gateway"]["target"]["docker"][key] = json!("");
     }
-    explicit["spec"]["sandboxes"]["assistant"]["image"] = json!({"ref": ""});
-    explicit["spec"]["gateway"]["runtime"] = json!({"provider": "docker"});
+    explicit["spec"]["gateway"]["target"]["docker"]["port"] = json!(0);
     explicit["spec"]["sandboxes"]["assistant"]["network"] = json!({"tier": ""});
     explicit["spec"]["services"]["qwen"]["serving"] = json!({
         "port": 0, "contextTokens": 0, "maxSequences": 0, "batchTokens": 0,
@@ -129,7 +118,7 @@ fn omitted_empty_and_zero_values_produce_the_same_defaults() {
     assert_eq!(parse(&explicit).unwrap(), expected);
     assert_eq!(parse(&explicit).unwrap().digest(), expected.digest());
     for path in [
-        "/spec/gateway/endpoint",
+        "/spec/gateway/target/docker/port",
         "/spec/sandboxes/assistant/image",
         "/spec/services/qwen/serving/port",
     ] {
@@ -141,7 +130,7 @@ fn omitted_empty_and_zero_values_produce_the_same_defaults() {
 
 #[test]
 fn required_fields_and_mutually_exclusive_provider_forms_are_rejected() {
-    let baseline = input("local.yaml");
+    let baseline = input("agents/local.yaml");
     for path in [
         "/apiVersion",
         "/kind",
@@ -175,7 +164,7 @@ fn required_fields_and_mutually_exclusive_provider_forms_are_rejected() {
 
 #[test]
 fn only_route_settings_permit_nested_null_values() {
-    let mut value = input("fabric-pi.yaml");
+    let mut value = input("agents/fabric-pi.yaml");
     let overrides = "/spec/sandboxes/assistant/agent/inference/routes/0/overrides";
     value.pointer_mut(overrides).unwrap()["settings"] = json!({});
     let pointer = "/spec/sandboxes/assistant/agent/inference/routes/0/overrides/settings";

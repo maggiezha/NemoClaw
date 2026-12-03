@@ -1,178 +1,315 @@
 <!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Deploy Your First OpenClaw Agent
+# Deploying Your First OpenClaw Agent
 
-In this tutorial, you configure one OpenClaw sandbox with an existing OpenShell gateway and inference endpoint.
-You then plan the deployment, apply it, and send one request to the agent.
-The commands use the v1 source-built tools and the [OpenClaw example at implementation revision `86b8d94273`](https://github.com/NVIDIA/NemoClaw/blob/86b8d94273a76a696e06b300dc29f7035b163667/examples/openclaw.yaml).
-The example keys providers and sandboxes by name, as do both inspected revisions. Keep the bundle and generated schema from the source revision used to build the image.
-A successful apply starts a runtime; only an invocation checks whether the agent replies.
+Deploy one OpenClaw agent with the v0.1.0 CLI, a local Docker engine, and a model served by NVIDIA Endpoints.
+NemoClaw creates an OpenShell gateway, workspace, and sandbox from the release's example YAML.
+You finish when OpenClaw returns a greeting, then remove the resources created by the tutorial.
+The procedure starts containers and sends a request that can incur inference charges.
 
-## Prepare the Tools and Services
+If you already run a gateway and model endpoint, [use those services](#using-an-existing-gateway-and-inference-endpoint).
+To build the CLI and agent image yourself, [deploy Hermes from a checkout](from-source.md) on Apple silicon or WSL2.
 
-Complete the [first-deployment prerequisites](prerequisites.md#before-the-first-deployment).
-You need a gateway you can operate, an endpoint that serves a known model, the matching OpenShell CLI, Docker Buildx, and `jq` for reading the runtime ID.
-The image commands below use a native Linux ARM64 build host and a Docker engine that retains image digests.
-The endpoint must be reachable from OpenShell, not only from your client host.
+## Preparing the Tools and Services
 
-Use a separate worktree at the inspected v1 implementation revision so the example, bundle, and image come from the same source.
-From the root of your NemoClaw checkout, run:
+Use a shell on Linux or Apple silicon macOS with `curl`, `jq`, and `uuidgen`.
+On Windows AMD64 or ARM64, [prepare Ubuntu under WSL2](prerequisites.md#preparing-windows-with-wsl2) and run every command in that Linux shell.
 
-```sh
-git fetch origin v1
-git worktree add --detach ../nemoclaw-v1 86b8d94273a76a696e06b300dc29f7035b163667
-cd ../nemoclaw-v1
-```
+1. [Install the v0.1.0 CLI bundle](install.md).
+   In WSL2, use the <a href="./install?language=linux#installing-on-linux-or-macos">Linux archive</a> in Ubuntu, not the native Windows installer.
+   The Linux and macOS bundles include OpenShell. A local Docker deployment needs no standalone client.
+2. Verify the version.
 
-Choose another unused directory if `../nemoclaw-v1` already exists; do not replace an existing worktree.
-Run the remaining commands from this v1 worktree root on the client host unless noted otherwise.
-Do not mix bundles, examples, and generated schemas from different revisions: their field validation can differ even when their map shape agrees.
+   ```sh
+   nemoclaw --version
+   ```
 
-[Build a native bundle](../build-deploy/build.md#build-a-native-bundle) from this v1 worktree and add its CLI to `PATH`:
+3. Create a new private working directory.
 
-```sh
-export PATH="$PWD/dist/linux_arm64/bin:$PATH"
-nemoclaw --help
-```
+   ```sh
+   deployment_dir=$(mktemp -d "$HOME/nemoclaw-first.XXXXXXXX")
+   ```
 
-Check that help lists `plan`, `apply`, and `destroy`.
-Keep this bundle unchanged for this deployment; if you rebuild it, keep a separate copy of the original bundle for recovery.
-There are no v1 release downloads or installer in this source-build workflow.
+   Continue only if the command succeeds. Each run creates a separate directory under your home directory.
+4. Change to the new directory in the same shell.
 
-[Build the OpenClaw image](../build-deploy/build.md#build-agent-images) from the same v1 revision on the native Linux ARM64 build host:
+   ```sh
+   cd "${deployment_dir:?Create the working directory first}"
+   ```
 
-```sh
-cargo images build --platform linux/arm64 openclaw
-docker image inspect nc-fabric:openclaw --format '{{index .RepoDigests 0}}'
-```
+   Run the rest of the tutorial from this directory. Stop if `cd` fails.
 
-Record the printed `NAME@sha256:DIGEST` reference.
-Make that image available to the gateway's sandbox compute daemon and to the engine you will name in the YAML for image inspection.
-An image build does not start an agent or prove that a model will reply.
+5. Find the OpenClaw `NAME@sha256:DIGEST` in the **Images** table of the [v0.1.0 release notes](https://github.com/NVIDIA/NemoClaw/releases/tag/v0.1.0).
+   Use the digest from the same release as the CLI bundle.
 
-## Configure One Deployment
+## Configuring One Deployment
 
-Copy `examples/openclaw.yaml` from the v1 worktree into a new deployment directory and create a fresh UUID:
+The default walkthrough uses a local engine and NVIDIA Endpoints. For an external deployment, [configure your existing services](#using-an-existing-gateway-and-inference-endpoint) instead.
 
-```sh
-mkdir -p .local/first-deployment
-cp examples/openclaw.yaml .local/first-deployment/deployment.yaml
-uuidgen
-```
+### Using Local Docker and NVIDIA Endpoints
 
-Edit `.local/first-deployment/deployment.yaml` using the UUID from `uuidgen`.
-Keep the example's provider key `local`, sandbox key `assistant`, and agent name `main` for this exercise.
-Replace the following illustrative values before planning:
+The managed example creates a gateway on the same Docker engine that runs the sandbox.
 
-| YAML path | Your value |
-|---|---|
-| `metadata.uid` | The fresh UUID; keep it for this deployment's lifetime. |
-| `metadata.name` | A label for this deployment. |
-| `spec.gateway.endpoint` | The existing gateway's client-reachable endpoint. |
-| `spec.gateway.engine` | The Docker or Podman engine containing the selected image; match `spec.gateway.runtime.provider`. |
-| `spec.inferenceProviders.local.endpoint` | The inference base URL reachable by the gateway. |
-| `spec.inferenceProviders.local.provider` and `.api` | The endpoint's protocol and API; the example uses `openai` with `openai-responses`. |
-| `spec.sandboxes.assistant.image.ref` | The immutable image reference from the build. |
-| `spec.sandboxes.assistant.agent.inference.routes[0].overrides.model` | The exact model ID the endpoint serves. |
-| `spec.sandboxes.assistant.agent.inference.routes[0].overrides.maxTokens` | A limit supported by the selected model, or remove this optional override. |
+1. Start Docker Engine on Linux or inside WSL2, or [Docker Desktop](https://docs.docker.com/desktop/) on Apple silicon.
+2. Check access to the selected engine.
+   On Linux or WSL2, use `unix:///var/run/docker.sock`.
+   On macOS, use the local socket shown by `docker context inspect desktop-linux --format '{{.Endpoints.docker.Host}}'`.
 
-Keep `spec.gateway.management: external`; this deployment does not manage the gateway or inference server.
-The external gateway's engine is used for image inspection; it does not transfer ownership of that gateway.
-Update the editor schema comment in the copied file to `../../schemas/nemoclaw-v1alpha1.schema.json`.
-For other fields, use the generated configuration reference from the selected v1 worktree (`docs/reference/configuration.md` there) or its [source-pinned v1 snapshot](../references/v1-configuration.md). This checkout's generated reference has the same map shape but different types for three optional fields; use the source-pinned schema to validate this example. Refer to [inference configuration](../agents-inference/inference.md) for task-specific choices.
+   ```sh
+   DOCKER_ENGINE=unix:///var/run/docker.sock
+   docker --host "$DOCKER_ENGINE" version
+   ```
 
-If your endpoint requires a key, add a reference under `spec.inferenceProviders.local`:
+   Expect both a Docker client and server.
+3. Pull the OpenClaw image by its release digest on that engine.
 
-```yaml
-credential:
-  env: INFERENCE_API_KEY
-```
+   ```sh
+   OPENCLAW_IMAGE='REPLACE_WITH_RELEASE_IMAGE_AND_DIGEST'
+   docker --host "$DOCKER_ENGINE" pull "$OPENCLAW_IMAGE"
+   ```
 
-Supply `INFERENCE_API_KEY` through a protected environment facility to the client running plan and apply; do not place its value in YAML.
-The caller supplies the key; OpenShell retains the installed value for routing, and the upstream operator controls revocation.
-Remove the caller-owned environment value when no longer needed; this does not revoke the upstream key.
-Use HTTPS for a credentialed inference endpoint and follow [credential ownership](../build-deploy/usage.md#configuration-and-credentials) for gateway authentication.
+   If the registry requires authentication, [sign in with Docker](https://docs.docker.com/reference/cli/docker/login/) before retrying. Proceed only after the pull succeeds.
+4. Get an [NVIDIA Endpoints API key](https://build.nvidia.com/settings/api-keys).
+5. Choose a model available to your account through the OpenAI Completions API.
+6. Download the [tagged managed Docker example](https://github.com/NVIDIA/NemoClaw/blob/v0.1.0/examples/onboarding/openclaw.yaml).
 
-## Plan and Apply
+   ```sh
+   curl -fL https://raw.githubusercontent.com/NVIDIA/NemoClaw/v0.1.0/examples/onboarding/openclaw.yaml -o deployment.yaml
+   ```
 
-Plan with the copied YAML and a dedicated state directory:
+7. Generate a fresh deployment UUID with `uuidgen`.
+8. Edit `deployment.yaml` for your engine, image, and model.
+   Keep the `managed` gateway mode, NVIDIA Endpoints provider, `assistant` sandbox key, and `NVIDIA_API_KEY` credential reference.
 
-```sh
-nemoclaw plan -o json --progress off --state-dir .local/first-deployment/state .local/first-deployment/deployment.yaml
-```
+   | YAML Path | Value |
+   |---|---|
+   | `metadata.uid` | The new UUID. Keep it for the lifetime of the deployment. |
+   | `spec.gateway.target.docker` | Replace `{}` with a mapping that has an `engine` key set to the same socket you used to pull the image. |
+   | `spec.sandboxes.assistant.image.ref` | The OpenClaw digest reference from the release. |
+   | `spec.sandboxes.assistant.agent.inference.routes[0].overrides.model` | The exact model ID available to your NVIDIA Endpoints account. |
 
-Review the resource changes and the `complete` field.
-A zero exit code means the preview succeeded, but `complete: false` means some prerequisites remain deferred.
-Resolve deferred work before using this as a complete plan; even `complete: true` does not verify service readiness or an agent reply.
-Plan does not invoke inference.
+The YAML names the credential variable, not its value.
+Supply `NVIDIA_API_KEY` through a protected environment facility or enter the key at the hidden prompt during interactive apply.
 
-Apply the same YAML and state directory only after reviewing the plan:
+## Planning and Applying
 
-```sh
-nemoclaw apply -o json --progress off --state-dir .local/first-deployment/state .local/first-deployment/deployment.yaml
-```
+Plan previews resource changes without invoking inference or pulling images.
+Apply computes its own checked plan, starts the runtime, and installs any inference credential in OpenShell for routing.
+Keep credential values out of YAML and shell history.
 
-Apply can create a workspace, provider registration, and sandbox, and start the agent runtime.
-It checks configuration and readiness but does not send an inference request.
-If apply fails, keep the YAML, original bundle, and full state directory; use [recovery guidance](../build-deploy/usage.md#recover-an-interrupted-operation) before retrying or removing anything.
+### Previewing the Deployment
 
-## Send a Verification Request
+Use a new state directory for this deployment.
 
-[Select the gateway and workspace](../agents-inference/interfaces.md#select-the-gateway-and-workspace) in the client terminal using the selectors reported by plan or apply.
-The OpenShell CLI needs its own gateway authentication; the YAML credential references do not configure its profile.
-For a plaintext loopback gateway matching the example's endpoint, use:
+1. Point the YAML's `# yaml-language-server: $schema=...` comment at `schemas/nemoclaw-v1alpha1.schema.json` in your bundle.
+   The bundle root is `/usr/local/nemoclaw` for the macOS package or `dist/PLATFORM` in the archive's installation directory.
+2. Generate a preview.
 
-```sh
-unset OPENSHELL_GATEWAY
-export OPENSHELL_GATEWAY_ENDPOINT=http://127.0.0.1:17671
-export OPENSHELL_WORKSPACE=REPLACE_WITH_REPORTED_WORKSPACE
-```
+   ```sh
+   nemoclaw plan -o json --progress off --state-dir .nemoclaw-first deployment.yaml
+   ```
 
-Replace the endpoint and workspace with the values reported for your deployment.
-For an authenticated gateway, follow the [profile selection procedure](../agents-inference/interfaces.md#select-the-gateway-and-workspace) instead.
+3. Check the exit status. If the preview failed, stop before reviewing or applying it.
+   If the first plan failed because the Docker gateway port is occupied or the subnet overlaps, follow these steps:
 
-Read the runtime ID for the `assistant` sandbox from this deployment's state, then invoke its agent named `main`:
+   1. Set the target's `port` to a free port or its `networkCIDR` to a non-overlapping private `/24`, depending on the error.
+   2. Rerun the preview.
 
-```sh
-RUNTIME_ID=$(jq -er '.resources[] | select(.mode == "managed" and .type == "fabric_agent" and .name == "assistant") | .instances[].attributes.runtime_id | select(type == "string" and length > 0)' .local/first-deployment/state/terraform.tfstate) || exit 1
-openshell sandbox exec -n assistant --no-tty -- fabric-agent-ctl invoke --agent main --runtime-id "$RUNTIME_ID" --input - <<'JSON'
-"Reply with a short greeting."
-JSON
-```
+   If a port conflict occurs after a successful plan, [free the bound port instead of changing it](../build-deploy/usage.md#recovering-an-interrupted-operation).
+   For other errors, see [deployment troubleshooting](../observability/troubleshooting.md#identifying-the-failure).
 
-Stop if the ID check fails; inspect the apply result and state rather than invoking with an empty ID.
+### Reviewing the Plan
+
+A zero exit status does not mean the preview is complete.
+
+1. Review the planned changes. Stop if any change is unexpected.
+2. Check the `complete` field.
+3. Review `deferred` checks separately from `unverified` advisories. Advisories alone do not make the plan incomplete.
+   Proceed only if every remaining deferral is expected to resolve during apply.
+   For example, an initial plan can be incomplete if apply must start a fresh gateway, prompt for a missing inference key, or pull an image absent from the engine.
+   Stop for unexplained deferrals or prerequisites that apply cannot resolve.
+   Generate a new preview after any YAML edit.
+
+### Applying the Reviewed Configuration
+
+Apply only the YAML you reviewed.
+
+1. Apply the reviewed YAML with the same state directory. The command saves the result to `apply.json`.
+
+   ```sh
+   nemoclaw apply -o json --progress off --state-dir .nemoclaw-first deployment.yaml > apply.json
+   ```
+
+2. Check the exit status. On failure, stop and keep the YAML, bundle, and entire state directory for [recovery](../build-deploy/usage.md#recovering-an-interrupted-operation).
+3. Verify that `apply.json` reports `"outcome": "succeeded"`. Stop if it does not. This result confirms deployment, not inference.
+
+## Sending a Verification Request
+
 This request can incur inference charges and add to the agent's conversation history.
-Check both the command outcome and `result.status` in its JSON response; a successful invocation has `result.status: succeeded`.
-Inspect `result.output` for the adapter's reply rather than assuming every adapter returns the same output shape.
-A reply verifies this particular endpoint, model, and agent request, not general model quality or tool reliability.
-The v1 source and opt-in tests do not establish that this procedure has succeeded on your hosts.
 
-## Preview and Remove the Deployment
+For local Docker and plaintext or mutual TLS gateways, the bundled client uses the saved deployment selection.
+If you configured an [existing gateway](#using-an-existing-gateway-and-inference-endpoint) with OIDC or bearer-token authentication, complete the corresponding agent-access handoff first.
 
-When finished, preserve any needed sandbox files or conversations before deletion.
-Preview removal using the same state directory:
+1. Read the agent name and runtime ID for `assistant` from the successful apply result.
+   If either lookup fails, stop and inspect [runtime diagnostics](../observability/troubleshooting.md#inference-and-agent-readiness).
 
-```sh
-nemoclaw plan --destroy --state-dir .local/first-deployment/state
-```
+   ```sh
+   AGENT=$(jq -er '.agents.assistant.agent | strings | select(length > 0)' apply.json) &&
+     RUNTIME_ID=$(jq -er '.agents.assistant.runtimeId | strings | select(length > 0)' apply.json)
+   ```
 
-Review the removal and retained-resource list.
-Destroy does not prompt and deletes the sandbox's writable files and conversation history.
-If you accept that loss, remove the deployment's owned workloads:
+2. Send one JSON prompt through Fabric inside the sandbox.
+   If you prepared a standalone client, replace `nemoclaw osh --state-dir .nemoclaw-first --` with `openshell` or its absolute path.
+   The command saves the Fabric result to a private file without overwriting any earlier result.
 
-```sh
-nemoclaw destroy --state-dir .local/first-deployment/state
-```
+   ```sh
+   (umask 077; set -C
+   nemoclaw osh --state-dir .nemoclaw-first -- sandbox exec -n assistant --no-tty -- fabric-agent-ctl invoke --agent "$AGENT" --runtime-id "$RUNTIME_ID" --input - > reply.json <<'JSON'
+   "Reply with a short greeting."
+   JSON
+   )
+   ```
 
-The external gateway and inference service remain with their operators; local state and some resources can remain after destroy.
-If teardown fails, retain the state directory and [resume with the same state](../build-deploy/usage.md#destroy).
-Refer to [retention and explicit cleanup](../build-deploy/usage.md#remove-retained-resources) before removing the state directory or revoking upstream credentials.
+3. Check the command's exit status. Stop on failure and consult [native diagnostics](../observability/troubleshooting.md#reading-native-service-logs).
+4. Check both Fabric statuses. Expect `true`: the outer `status` and the agent's `result.status` must both be `succeeded`.
+
+   ```sh
+   jq -e '.status == "succeeded" and .result.status == "succeeded"' reply.json
+   ```
+
+   If the check fails, stop and consult [native diagnostics](../observability/troubleshooting.md#reading-native-service-logs).
+   Do not replay an invocation with unknown effects.
+5. Read the OpenClaw reply without printing the rest of the Fabric result.
+
+   ```sh
+   jq -er '.result.output.response | strings | select(length > 0)' reply.json
+   ```
+
+   Expect a short greeting. If it is missing or unexpected, stop and consult [inference and agent readiness](../observability/troubleshooting.md#inference-and-agent-readiness).
+   This verifies the request for the selected endpoint and model, not general compatibility.
+
+## Previewing and Removing the Deployment
+
+Destroy does not prompt.
+It removes the deployment's sandbox, workspace, and owned provider registrations and profiles.
+It also removes a gateway created by the deployment.
+The sandbox's writable files and conversation history are lost.
+Externally managed services, images, and local deployment state remain.
+
+### Previewing Cleanup
+
+If the external gateway configuration references a credential or TLS files, set the corresponding environment variables before previewing cleanup. Use an unexpired credential. Neither preview nor destroy prompts for these values.
+
+1. Preserve any agent files or conversations you need.
+2. Preview removal with the original bundle and state directory.
+
+   ```sh
+   nemoclaw plan --destroy -o json --state-dir .nemoclaw-first
+   ```
+
+3. Check the preview's exit status. On failure, stop, keep the state directory, and consult [deployment troubleshooting](../observability/troubleshooting.md#identifying-the-failure).
+4. Verify that the preview reports `"complete": true"`.
+   If it is incomplete, stop and resolve the reported blockers before continuing.
+5. Review the planned removals and any retained resources.
+
+### Removing the Reviewed Deployment
+
+Start a new destroy only after a successful, complete preview.
+
+1. Destroy the deployment only if you accept the listed removals.
+
+   ```sh
+   nemoclaw destroy --state-dir .nemoclaw-first
+   ```
+
+2. Check the destroy result.
+   If it fails, keep the entire state directory and follow the [teardown recovery guidance](../observability/troubleshooting.md#identifying-the-failure).
+
+### Handling Retained Resources and Credentials
+
+After destroy succeeds, decide whether to keep the remaining resources and local state.
+
+1. Review [retention and explicit cleanup](../build-deploy/usage.md#removing-retained-resources) before deleting local state.
+2. Clear any caller-owned credential variables that you no longer need.
+   This does not revoke the upstream credentials.
+
+## Using an Existing Gateway and Inference Endpoint
+
+Use this configuration in place of local Docker and NVIDIA Endpoints. You need permission to create a workspace and sandbox on the existing gateway.
+
+### Checking Service Compatibility
+
+Check the gateway and inference endpoint before editing the deployment example.
+
+1. Complete [Preparing the Tools and Services](#preparing-the-tools-and-services).
+2. Obtain the gateway endpoint and credentials from its operator.
+3. Verify that the gateway reports the OpenShell version pinned as `components.gateway.version` in the release's [`version-pins.json`](../reference/compatibility.md#using-one-release-together).
+4. Confirm the gateway's compute driver. This example supports Docker or Podman; your YAML target must match the reported driver.
+5. Verify that the inference endpoint is reachable from OpenShell and supports the chosen [request API](../agents-inference/inference.md#choosing-the-request-api).
+
+### Configuring the External Deployment
+
+Use the service settings you verified to prepare the external example.
+
+1. Download the [tagged external gateway example](https://github.com/NVIDIA/NemoClaw/blob/v0.1.0/examples/agents/openclaw.yaml).
+
+   ```sh
+   curl -fL https://raw.githubusercontent.com/NVIDIA/NemoClaw/v0.1.0/examples/agents/openclaw.yaml -o deployment.yaml
+   ```
+
+2. Generate a fresh deployment UUID with `uuidgen`.
+3. Edit `deployment.yaml` for your services. Keep the `external` gateway mode, `local` provider key, and `assistant` sandbox key.
+
+   | YAML Path | Value |
+   |---|---|
+   | `metadata.uid` | The new UUID. Keep it for the lifetime of the deployment. |
+   | `metadata.name` | A label for this deployment. |
+   | `spec.gateway.endpoint` | The existing gateway's client-reachable endpoint. |
+   | `spec.gateway.target.docker.engine` | The engine that runs the gateway's sandboxes. For Podman, replace `target.docker` with `target.podman` and name that engine. |
+   | `spec.inferenceProviders.local.endpoint` | The inference base URL reachable from OpenShell, not just from your client. |
+   | `spec.inferenceProviders.local.provider` and `.api` | The endpoint's provider and request API. The example uses `openai` with `openai-responses`. |
+   | `spec.sandboxes.assistant.image.ref` | The OpenClaw digest reference from the release. |
+   | `spec.sandboxes.assistant.agent.inference.routes[0].overrides.model` | The exact model ID the endpoint serves. |
+   | `spec.sandboxes.assistant.agent.inference.routes[0].overrides.maxTokens` | A limit the model supports. You can omit this override. |
+
+4. Confirm that the sandbox engine can acquire the image digest. If it needs registry credentials, follow [private registry setup](../build-deploy/usage.md#pulling-from-private-registries).
+5. If the gateway requires authentication, [configure gateway credential or TLS references](../build-deploy/usage.md#supplying-credential-references). For OIDC, include the [operator-provided login settings](../reference/cli.md#logging-in-to-an-oidc-gateway).
+6. For a credentialed HTTPS inference endpoint, add this reference under `spec.inferenceProviders.local`.
+
+    ```yaml
+    credential:
+      env: INFERENCE_API_KEY
+    ```
+
+7. Supply the referenced values through a protected environment facility.
+8. Follow [Planning and Applying](#planning-and-applying) with the external example.
+
+### Preparing Agent Access on an Existing Gateway
+
+For plaintext or mutual TLS (mTLS), the bundled client needs no separate setup. For other gateways, complete the matching procedure before sending a request.
+
+For external OpenID Connect (OIDC), the JSON apply result contains the registration arguments. The text equivalent is the `Register once:` command.
+
+1. Display the registration command.
+
+   ```sh
+   jq -er '.connection.openshellRegistration | select(type == "array" and length > 0) | ["nemoclaw", "osh", "--state-dir", ".nemoclaw-first", "--"] + . | @sh' apply.json
+   ```
+
+   If the command is absent, stop and check the [OIDC configuration](../reference/cli.md#logging-in-to-an-oidc-gateway).
+2. Run the displayed command to [register and sign in](../reference/cli.md#logging-in-to-an-oidc-gateway). OpenShell stores and renews the sign-in tokens.
+
+For bearer tokens without OIDC settings, the bundle does not handle interactive agent access:
+
+1. [Prepare a standalone OpenShell CLI](prerequisites.md#preparing-the-standalone-openshell-cli).
+2. [Select the gateway and workspace](../agents-inference/interfaces.md#selecting-a-standalone-cli-for-bearer-token-gateways) using `connection.gatewayEndpoint` and `connection.workspace` in `apply.json`.
+
+After any required setup, return to the shared walkthrough:
+
+1. Follow [Sending a Verification Request](#sending-a-verification-request).
+2. Follow [Previewing and Removing the Deployment](#previewing-and-removing-the-deployment) when you are done. Teardown leaves the external gateway and inference endpoint intact.
 
 ## Next Steps
 
-After verifying the request and cleaning up or retaining your test deployment, use the relevant guide for routine operations.
-
-- [Change or recover a deployment](../build-deploy/usage.md#updates-and-recovery).
-- [Choose another inference configuration](../agents-inference/inference.md).
-- [Understand deployment data retention](../build-deploy/state.md#deletion-and-retention).
+For your own deployment, [author deployment YAML](onboard.md) or choose another [inference setup](../agents-inference/inference.md). For an existing deployment, use the [operation and recovery guide](../build-deploy/usage.md#updates-and-recovery).

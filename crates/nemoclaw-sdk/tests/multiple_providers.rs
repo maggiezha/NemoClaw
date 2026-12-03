@@ -31,8 +31,10 @@ fn hosted(mut value: Value) -> Value {
 }
 #[test]
 fn a_sandbox_attaches_the_union_of_selected_providers_with_bound_credentials() {
-    let input: Value =
-        serde_saphyr::from_str(include_str!("../../../examples/fabric-openclaw.yaml")).unwrap();
+    let input: Value = serde_saphyr::from_str(include_str!(
+        "../../../examples/agents/fabric-openclaw.yaml"
+    ))
+    .unwrap();
     let mut value = hosted(input);
     let mut other = value["spec"]["sandboxes"]["assistant"].clone();
     other["agent"]["inference"]["routes"]
@@ -123,10 +125,89 @@ fn a_sandbox_attaches_the_union_of_selected_providers_with_bound_credentials() {
         doc
     );
 }
+/// OpenShell attaches at most 32 providers to one sandbox; a deployment has no
+/// such limit, so sandboxes with their own credentials scale with the fleet.
+#[test]
+fn a_kubernetes_deployment_selects_a_provider_for_each_of_256_sandboxes() {
+    let mut value: Value = serde_saphyr::from_str(include_str!(
+        "../../../examples/platforms/kubernetes/managed-development.yaml"
+    ))
+    .unwrap();
+    let mut sandbox = value["spec"]["sandboxes"]["assistant"].clone();
+    sandbox["inferenceProviders"] =
+        json!({"own": value["spec"]["inferenceProviders"]["hosted-nvidia"]});
+    sandbox["agent"] = json!({"name": "primary", "inference": {"routes": [
+        {"name": "primary", "providerRef": "own", "overrides": {"model": "nvidia/nemotron-3-ultra-550b-a55b"}}
+    ]}});
+    value["spec"]["sandboxes"] = Value::Object(
+        (0..256)
+            .map(|index| (format!("agent-{index}"), sandbox.clone()))
+            .collect(),
+    );
+    let document = Document::parse(value.to_string().as_bytes()).unwrap();
+    assert_eq!(document.selected_inference_providers().unwrap().len(), 256);
+}
+
+/// Inference providers, web search, and `api` integrations each attach one
+/// provider to the sandbox, and OpenShell refuses a sandbox with more than 32.
+#[test]
+fn a_sandbox_with_more_than_32_attached_providers_is_rejected_by_name() {
+    let input: Value =
+        serde_saphyr::from_str(include_str!("../../../examples/features/web-search.yaml")).unwrap();
+    // The researcher attaches web search beside its inference providers,
+    // and with `api`, an api integration.
+    let attach = |providers: usize, api: bool| {
+        let mut value = input.clone();
+        if api {
+            value["spec"]["integrations"]["bookings"] = json!({
+                "kind": "api", "endpoints": ["https://bookings.example.com/mcp"],
+                "credential": {"env": "BOOKINGS_API_KEY"}
+            });
+            value["spec"]["sandboxes"]["researcher"]["agent"]["integrationRefs"] =
+                json!(["search", "bookings"]);
+        }
+        let researcher = &mut value["spec"]["sandboxes"]["researcher"];
+        researcher["inferenceProviders"] = Value::Object(
+            (0..providers)
+                .map(|index| {
+                    (
+                        format!("p{index}"),
+                        json!({"provider": "openai", "endpoint": "http://172.20.0.1:11446/v1"}),
+                    )
+                })
+                .collect(),
+        );
+        researcher["agent"]["inference"] = json!({
+            "default": "r0",
+            "routes": (0..providers)
+                .map(|index| json!({"name": format!("r{index}"), "providerRef": format!("p{index}"), "overrides": {"model": "qwen3:4b"}}))
+                .collect::<Vec<_>>()
+        });
+        value
+    };
+    for (providers, api) in [(31, false), (30, true)] {
+        Document::parse(attach(providers, api).to_string().as_bytes())
+            .unwrap_or_else(|error| panic!("{providers} providers, api {api}: {error}"));
+    }
+    for (providers, api) in [(32, false), (31, true)] {
+        let error = Document::parse(attach(providers, api).to_string().as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with("spec.sandboxes.researcher (line ")
+                && error.contains("attaches 33")
+                && error.contains("at most 32"),
+            "{providers} providers, api {api}: {error}"
+        );
+    }
+}
+
 #[test]
 fn managed_inference_remains_owned_when_the_default_uses_a_hosted_provider() {
-    let mut value: Value =
-        serde_saphyr::from_str(include_str!("../../../examples/spark/vllm.yaml")).unwrap();
+    let mut value: Value = serde_saphyr::from_str(include_str!(
+        "../../../examples/platforms/docker/vllm/dgx-spark/vllm.yaml"
+    ))
+    .unwrap();
     let local_name = value["spec"]["inferenceProviders"]
         .as_object()
         .unwrap()
@@ -161,8 +242,10 @@ fn managed_inference_remains_owned_when_the_default_uses_a_hosted_provider() {
 
 #[test]
 fn managed_ollama_installs_while_an_external_provider_is_the_default() {
-    let value: Value =
-        serde_saphyr::from_str(include_str!("../../../examples/managed-ollama.yaml")).unwrap();
+    let value: Value = serde_saphyr::from_str(include_str!(
+        "../../../examples/platforms/docker/ollama/dgx-spark/managed-ollama.yaml"
+    ))
+    .unwrap();
     let local_name = value["spec"]["inferenceProviders"]
         .as_object()
         .unwrap()
@@ -184,13 +267,21 @@ fn managed_ollama_installs_while_an_external_provider_is_the_default() {
     )["depends_on"]
         .as_array()
         .unwrap();
-    assert_eq!(dependencies, &[json!("data.openshell_gateway.apply")]);
+    assert_eq!(
+        dependencies,
+        &[
+            json!("data.openshell_gateway.apply"),
+            json!("data.fabric_harnesses.sandbox_assistant_acquired")
+        ]
+    );
 }
 
 #[test]
 fn multiple_selected_ollama_installers_have_independent_resources_and_dependencies() {
-    let mut value: Value =
-        serde_saphyr::from_str(include_str!("../../../examples/managed-ollama.yaml")).unwrap();
+    let mut value: Value = serde_saphyr::from_str(include_str!(
+        "../../../examples/platforms/docker/ollama/dgx-spark/managed-ollama.yaml"
+    ))
+    .unwrap();
     let mut other = value["spec"]["inferenceProviders"]["local"].clone();
     other["serviceRef"] = json!("other");
     let mut other_service = value["spec"]["services"]["ollama-server"].clone();
@@ -223,8 +314,10 @@ fn multiple_selected_ollama_installers_have_independent_resources_and_dependenci
 
 #[test]
 fn managed_services_have_independent_storage_credentials_and_dependencies() {
-    let mut value: Value =
-        serde_saphyr::from_str(include_str!("../../../examples/spark/vllm.yaml")).unwrap();
+    let mut value: Value = serde_saphyr::from_str(include_str!(
+        "../../../examples/platforms/docker/vllm/dgx-spark/vllm.yaml"
+    ))
+    .unwrap();
     let first = "qwen";
     value["spec"]["services"]["qwen"]["authentication"] = json!("bearer");
     let mut other = value["spec"]["inferenceProviders"][first].clone();

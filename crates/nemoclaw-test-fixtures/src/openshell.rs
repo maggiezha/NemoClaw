@@ -23,9 +23,15 @@ pub trait SandboxExecution: Send + Sync {
     fn exec(&self, request: &p::ExecSandboxRequest) -> Result<std::process::Output, Status>;
 }
 
+/// Rewrites a sandbox as a gateway admission interceptor does.
+pub type SandboxAdmission = Arc<dyn Fn(&mut p::Sandbox) + Send + Sync>;
+
 #[derive(Default)]
 pub struct State {
     pub sandbox_execution: Option<Arc<dyn SandboxExecution>>,
+    /// Rewrites each sandbox as CreateSandbox stores it, as a gateway
+    /// admission interceptor such as APF does.
+    pub sandbox_admission: Option<SandboxAdmission>,
     pub driver: Option<String>,
     pub gateway_info: Option<p::GetGatewayInfoResponse>,
     pub gateway_reads: usize,
@@ -35,6 +41,20 @@ pub struct State {
     pub providers: HashMap<String, p::Provider>,
     pub sandboxes: HashMap<String, p::Sandbox>,
     pub active_policy: Option<p::SandboxPolicy>,
+    /// Each sandbox's policy revisions after its first, by sandbox ID, as a
+    /// sandbox-scoped UpdateConfig with a policy stores them. The first is the
+    /// policy the sandbox was created with.
+    pub policy_revisions: HashMap<String, Vec<p::SandboxPolicyRevision>>,
+    /// The statuses sandboxes report for the next revisions UpdateConfig
+    /// stores, in order; once they run out, each revision loads.
+    pub policy_loads: std::collections::VecDeque<p::PolicyStatus>,
+    /// Lose the reply to the next policy UpdateConfig after storing it.
+    pub lose_policy_update: bool,
+    /// Sandbox-scoped UpdateConfig requests, in order.
+    pub config_updates: Vec<p::UpdateConfigRequest>,
+    /// Rewrites a sandbox as an UpdateConfig without a policy reaches it, as
+    /// APF does by injecting its bundle's policy.
+    pub config_update: Option<SandboxAdmission>,
     pub sandbox_phase: Option<p::SandboxPhase>,
     pub sandbox_conditions: Vec<p::SandboxCondition>,
     pub configuration_admission: Option<p::SandboxConfigurationAdmission>,
@@ -49,6 +69,11 @@ pub struct State {
     pub fabric_stopped: HashSet<String>,
     /// Running Fabric runtimes by ID, each naming its sandbox ID.
     pub fabric_runtimes: HashMap<String, String>,
+    /// Runtime IDs Fabric marked failed, as after provider errors, while their
+    /// processes still run: a check or invoke finds them unavailable, a stop
+    /// ends them, and until then their processes hold the agent's kept state
+    /// and native ports, so a start in their sandbox is refused.
+    pub fabric_failed: HashSet<String>,
     /// Successful starts by sandbox ID, which number later runtime IDs.
     pub fabric_starts: HashMap<String, usize>,
     /// Sandboxes where a start failed with unknown effects; Fabric refuses
@@ -62,6 +87,12 @@ pub struct State {
     pub sandbox_files: HashMap<String, Vec<u8>>,
     /// Start requests answered as though `serve` were not yet listening.
     pub host_unavailable_starts: usize,
+    /// Start requests refused as Fabric refuses one while another runtime
+    /// still owns the agent's kept state: `state_in_use`, with no effects.
+    pub state_in_use_starts: usize,
+    /// Runtime IDs with a request in flight. Like Fabric, the bridge refuses
+    /// to stop them with `runtime_busy` and keeps them running.
+    pub busy_runtimes: HashSet<String>,
     /// Why a running runtime's check does not pass, as Fabric's reason code,
     /// such as `unsupported_adapter`, `probe_timeout`, or an adapter's own
     /// failure; none passes.
@@ -141,6 +172,11 @@ pub struct Fixture {
     task: tokio::task::JoinHandle<()>,
 }
 impl Fixture {
+    /// Stop serving, as a gateway process that exited: new connections are
+    /// refused.
+    pub fn stop(&self) {
+        self.task.abort();
+    }
     pub async fn start() -> Self {
         Self::start_with_tls(None).await
     }
@@ -250,7 +286,7 @@ pub async fn test_against_gateways(
 impl State {
     /// Apply a fixture declaration's gateway part: the compute driver, a
     /// sandbox creation delay, and a one-time `change` that an outage between
-    /// runs would make: stop one sandbox's Fabric runtime, or forget every
+    /// runs would make: stop or fail one sandbox's Fabric runtime, or forget every
     /// registration, profile, or sandbox.
     pub fn declare(&mut self, declared: &serde_json::Value) {
         self.driver = declared["compute_driver"].as_str().map(str::to_owned);
@@ -273,6 +309,17 @@ impl State {
             let id = sandbox_id(self, name);
             self.fabric_runtimes
                 .retain(|_, sandbox| Some(&*sandbox) != id.as_ref());
+        }
+        // Fabric marks the runtime failed but leaves its processes running.
+        if let Some(name) = change["fail_agent_runtime"].as_str() {
+            let id = sandbox_id(self, name);
+            let failed: Vec<String> = self
+                .fabric_runtimes
+                .iter()
+                .filter(|(_, sandbox)| Some(*sandbox) == id.as_ref())
+                .map(|(runtime, _)| runtime.clone())
+                .collect();
+            self.fabric_failed.extend(failed);
         }
         // Someone changes the agent's model inside its sandbox, outside OpenTofu.
         if let Some(name) = change["change_agent_model"].as_str()
@@ -305,17 +352,18 @@ impl State {
                 "credentials": provider.credentials.iter()
                     .map(|(name, value)| (name.clone(), source(value))).collect::<BTreeMap<_, _>>()})
         }).collect();
-        let sandboxes: Vec<_> = self.created_sandboxes.iter().map(|sandbox| {
-            let meta = sandbox.metadata.clone().unwrap_or_default();
-            let spec = sandbox.spec.clone().unwrap_or_default();
-            let endpoints: Vec<String> = spec.policy.iter()
+        // A policy's endpoints and middleware bindings.
+        let endpoints = |policy: Option<&p::SandboxPolicy>| -> Vec<String> {
+            policy
+                .into_iter()
                 .flat_map(|policy| policy.network_policies.values())
                 .flat_map(|rule| &rule.endpoints)
                 .map(|endpoint| format!("{}:{}{}", endpoint.host, endpoint.port, endpoint.path))
-                .collect();
-            let driver_config = spec.template.as_ref().and_then(|template| template.driver_config.as_ref())
-                .map(openshell_core::proto_struct::struct_to_json_value);
-            let middlewares: BTreeMap<_, _> = spec.policy.iter()
+                .collect()
+        };
+        let middlewares =
+            |policy: Option<&p::SandboxPolicy>| -> BTreeMap<String, serde_json::Value> {
+                policy.into_iter()
                 .flat_map(|policy| &policy.network_middlewares)
                 .map(|(key, entry)| {
                     let selector = entry.endpoints.clone().unwrap_or_default();
@@ -324,11 +372,53 @@ impl State {
                         "config": entry.config.as_ref().map(openshell_core::proto_struct::struct_to_json_value),
                         "include": selector.include, "exclude": selector.exclude}))
                 })
-                .collect();
+                .collect()
+            };
+        let sandboxes: Vec<_> = self.created_sandboxes.iter().map(|sandbox| {
+            let meta = sandbox.metadata.clone().unwrap_or_default();
+            let spec = sandbox.spec.clone().unwrap_or_default();
+            let driver_config = spec.template.as_ref().and_then(|template| template.driver_config.as_ref())
+                .map(openshell_core::proto_struct::struct_to_json_value);
+            let resources = spec.template.as_ref().and_then(|template| template.resources.as_ref())
+                .map(openshell_core::proto_struct::struct_to_json_value);
             json!({"id": meta.id, "name": meta.name, "workspace": meta.workspace, "labels": meta.labels,
-                "providers": spec.providers, "command": spec.command, "policy_endpoints": endpoints,
-                "policy_middlewares": middlewares, "driver_config": driver_config})
+                "providers": spec.providers, "command": spec.command,
+                "policy_endpoints": endpoints(spec.policy.as_ref()),
+                "policy_middlewares": middlewares(spec.policy.as_ref()), "driver_config": driver_config,
+                "resources": resources,
+                "gpu_count": spec.resource_requirements.and_then(|resources| resources.gpu).map(|gpu| gpu.count.unwrap_or(1))})
         }).collect();
+        // The policy each sandbox holds now, by workspace and name: its latest
+        // revision, numbered from the one it was created with.
+        let policies: BTreeMap<_, _> = self
+            .sandboxes
+            .iter()
+            .map(|(key, sandbox)| {
+                let latest = sandbox
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| self.policy_revisions.get(&metadata.id))
+                    .and_then(|revisions| revisions.last());
+                let policy = match latest {
+                    Some(revision) => revision.policy.clone(),
+                    None => sandbox
+                        .spec
+                        .as_ref()
+                        .and_then(|spec| spec.policy.as_ref())
+                        .map(started),
+                };
+                let policy = policy.as_ref();
+                let filesystem = policy
+                    .and_then(|policy| policy.filesystem.clone())
+                    .unwrap_or_default();
+                (
+                    key,
+                    json!({"version": latest.map_or(1, |revision| revision.version),
+                "read_only": filesystem.read_only, "read_write": filesystem.read_write,
+                "endpoints": endpoints(policy), "middlewares": middlewares(policy)}),
+                )
+            })
+            .collect();
         let profiles: BTreeMap<_, _> = self
             .profiles
             .values()
@@ -353,6 +443,27 @@ impl State {
                     json!({"inference_capable": profile.inference_capable,
                 "credentials": credentials, "endpoints": endpoints, "binaries": binaries}),
                 )
+            })
+            .collect();
+        let profile_mcp_rules: BTreeMap<_, Vec<_>> = self
+            .profiles
+            .values()
+            .map(|profile| {
+                let rules = profile
+                    .endpoints
+                    .iter()
+                    .filter(|endpoint| endpoint.protocol == "mcp")
+                    .flat_map(|endpoint| &endpoint.rules)
+                    .filter_map(|rule| rule.allow.as_ref())
+                    .map(|allow| {
+                        let tool = allow
+                            .params
+                            .get("name")
+                            .map(|name| json!({"glob": name.glob, "any": name.any}));
+                        json!({"method": allow.method, "tool": tool})
+                    })
+                    .collect();
+                (&profile.id, rules)
             })
             .collect();
         let exposures: Vec<Vec<_>> = self
@@ -405,6 +516,17 @@ impl State {
             .iter()
             .map(|rpc| rpc.trim_start_matches("/openshell.v1.OpenShell/"))
             .collect();
+        let services: BTreeMap<String, _> = self
+            .services
+            .iter()
+            .map(|((workspace, sandbox, name), endpoint)| {
+                (
+                    format!("{workspace}/{sandbox}/{name}"),
+                    json!({"target_port": endpoint.target_port,
+                "authorization_mode": endpoint.authorization_mode().as_str_name()}),
+                )
+            })
+            .collect();
         json!({
             "rpcs": rpcs, "created_providers": providers, "created_sandboxes": sandboxes,
             "exposures": exposures, "execs": execs, "fabric_starts": self.fabric_starts,
@@ -415,10 +537,13 @@ impl State {
             "effects": self.effects,
             "peak_sandbox_creates": self.peak_sandbox_creates,
             "sandbox_deletes": self.delete_calls,
-            // What the gateway holds now: sandbox IDs by name, registration
+            // What the gateway holds now: sandbox IDs by name, sandbox policies
+            // and service endpoints by workspace, sandbox, and name, registration
             // names and their credentials' sources, and provider profiles by ID.
-            "sandboxes": live, "registrations": registrations,
+            "sandboxes": live, "policies": policies, "services": services,
+            "registrations": registrations,
             "registration_credentials": registration_credentials, "profiles": profiles,
+            "profile_mcp_rules": profile_mcp_rules,
         })
     }
 }
@@ -576,6 +701,12 @@ impl tower::Service<http::Request<Body>> for Service {
                     })
                     .await
                 }
+                "/openshell.v1.OpenShell/UpdateConfig" => {
+                    unary(request, state, |state, request| {
+                        update_config(state, request)
+                    })
+                    .await
+                }
                 "/openshell.v1.OpenShell/GetWorkspace" => {
                     unary(request, state, |state, request| {
                         get_workspace(state, &request)
@@ -610,6 +741,12 @@ impl tower::Service<http::Request<Body>> for Service {
                     unary(request, state, delete_workspace).await
                 }
                 "/openshell.v1.OpenShell/GetService" => unary(request, state, get_service).await,
+                "/openshell.v1.OpenShell/ExposeService" => {
+                    unary(request, state, expose_service).await
+                }
+                "/openshell.v1.OpenShell/DeleteService" => {
+                    unary(request, state, delete_service).await
+                }
                 "/openshell.v1.OpenShell/DeleteProvider" => {
                     unary(request, state, |state, request| {
                         delete_provider(state, &request)
@@ -737,34 +874,57 @@ fn create_provider(
         ..Default::default()
     })
 }
+/// Update a provider as the pinned OpenShell server does
+/// (`update_provider_record_validating`, 152c59d): the stored provider keeps
+/// its metadata, labels and annotations included, and refuses another type or
+/// profile workspace; the request's credentials and config merge into it, and
+/// an empty value removes its key.
 fn update_provider(
     state: &mut State,
     q: p::UpdateProviderRequest,
 ) -> Result<p::ProviderResponse, Status> {
-    let mut provider = q
+    let update = q
         .provider
         .ok_or_else(|| Status::invalid_argument("missing"))?;
-    let meta = provider
+    let meta = update
         .metadata
-        .as_mut()
+        .as_ref()
         .ok_or_else(|| Status::invalid_argument("missing"))?;
     validate_provider_metadata(meta)?;
     let key = format!("{}/{}", workspace(&q.workspace_scope)?, meta.name);
-    let prior = state
+    let mut provider = state
         .providers
         .get(&key)
         .ok_or_else(|| Status::not_found("absent"))?
-        .metadata
-        .as_ref()
-        .unwrap();
+        .clone();
+    let prior = provider.metadata.as_mut().unwrap();
     if meta.id != prior.id
         || meta.resource_version != prior.resource_version
         || meta.resource_version == 0
     {
         return Err(Status::aborted("version conflict"));
     }
-    meta.workspace = prior.workspace.clone();
-    meta.resource_version += 1;
+    prior.resource_version += 1;
+    if (!update.r#type.is_empty() && update.r#type != provider.r#type)
+        || (!update.profile_workspace.is_empty()
+            && update.profile_workspace != provider.profile_workspace)
+    {
+        return Err(Status::invalid_argument(
+            "provider type and profile workspace cannot be changed",
+        ));
+    }
+    for (stored, changes) in [
+        (&mut provider.credentials, update.credentials),
+        (&mut provider.config, update.config),
+    ] {
+        for (key, value) in changes {
+            if value.is_empty() {
+                stored.remove(&key);
+            } else {
+                stored.insert(key, value);
+            }
+        }
+    }
     state.conditional_updates += 1;
     state.effects += 1;
     state.providers.insert(key, provider.clone());
@@ -886,8 +1046,12 @@ fn create_sandbox(
     if state.sandboxes.contains_key(&key) {
         return Err(Status::already_exists("collision"));
     }
+    // The gateway checks every exposure before it creates the sandbox.
+    for exposure in &q.service_exposures {
+        exposure_mode(exposure.target_port, exposure.authorization_mode)?;
+    }
     state.sandbox_exposures.push(q.service_exposures.clone());
-    let sandbox = p::Sandbox {
+    let mut sandbox = p::Sandbox {
         metadata: Some(p::ObjectMeta {
             annotations: q.annotations,
             ..state.metadata(q.name, workspace(&q.workspace_scope)?, q.labels)
@@ -901,6 +1065,9 @@ fn create_sandbox(
         }),
         ..Default::default()
     };
+    if let Some(admission) = &state.sandbox_admission {
+        admission(&mut sandbox);
+    }
     if let Some(execution) = &state.sandbox_execution {
         let mut credentials = HashMap::new();
         for name in &sandbox.spec.as_ref().unwrap().providers {
@@ -929,42 +1096,27 @@ fn create_sandbox(
         }
     }
     state.created("sandbox");
-    // The gateway stores each exposure as an endpoint, resolving an omitted
-    // authorization mode to STRIP, and reports each endpoint's URL.
+    // The gateway stores each exposure as ExposeService does and reports each
+    // endpoint's URL. It routes services itself and has no application
+    // origin, so each preferred URL is the gateway-routed one.
+    let meta = sandbox.metadata.clone().unwrap();
     let mut service_urls = HashMap::new();
     for exposure in q.service_exposures {
-        let meta = sandbox.metadata.as_ref().unwrap();
-        let mode = match p::ServiceAuthorizationMode::try_from(exposure.authorization_mode) {
-            Ok(p::ServiceAuthorizationMode::Unspecified) => p::ServiceAuthorizationMode::Strip,
-            Ok(mode) => mode,
-            Err(_) => return Err(Status::invalid_argument("authorization_mode is invalid")),
-        };
-        let endpoint = p::ServiceEndpoint {
-            metadata: Some(state.metadata(
-                format!("{}--{}", meta.name, exposure.service),
-                meta.workspace.clone(),
-                HashMap::from([("sandbox".into(), meta.name.clone())]),
-            )),
-            sandbox_id: meta.id.clone(),
-            sandbox: meta.name.clone(),
-            name: exposure.service.clone(),
-            target_port: exposure.target_port,
-            domain: true,
-            authorization_mode: mode as i32,
-        };
-        service_urls.insert(exposure.service, service_response(endpoint.clone()).url);
-        state.services.insert(
-            (
-                meta.workspace.clone(),
-                meta.name.clone(),
-                endpoint.name.clone(),
-            ),
-            endpoint,
-        );
+        let url = store_service(
+            state,
+            &meta,
+            exposure.service.clone(),
+            exposure.target_port,
+            exposure.authorization_mode,
+        )?
+        .url;
+        service_urls.insert(exposure.service, url);
     }
     Ok(p::SandboxResponse {
         sandbox: Some(sandbox),
+        gateway_service_urls: service_urls.clone(),
         service_urls,
+        application_service_urls: HashMap::new(),
     })
 }
 fn get_sandbox(state: &mut State, q: &p::GetSandboxRequest) -> Result<p::SandboxResponse, Status> {
@@ -1018,9 +1170,12 @@ fn service_response(endpoint: p::ServiceEndpoint) -> p::ServiceEndpointResponse 
     } else {
         format!("{workspace}--{}--{}", endpoint.sandbox, endpoint.name)
     };
+    let url = format!("http://{host}.services.fixture.test/");
     p::ServiceEndpointResponse {
         endpoint: Some(endpoint),
-        url: format!("http://{host}.services.fixture.test/"),
+        gateway_url: url.clone(),
+        url,
+        application_url: String::new(),
     }
 }
 fn get_service(
@@ -1042,6 +1197,223 @@ fn get_service(
         .clone();
     Ok(service_response(endpoint))
 }
+/// A sandbox-scoped configuration update: a complete policy, or none. Without
+/// one, the configured rewrite stands in for the interceptor that fills it.
+fn update_config(
+    state: &mut State,
+    q: p::UpdateConfigRequest,
+) -> Result<p::UpdateConfigResponse, Status> {
+    let key = format!("{}/{}", workspace(&q.workspace_scope)?, q.sandbox);
+    if q.global || !q.merge_operations.is_empty() {
+        return Err(Status::unimplemented("only a sandbox-scoped update"));
+    }
+    state.config_updates.push(q.clone());
+    if let Some(policy) = q.policy {
+        return update_policy(state, &key, policy, q.annotations);
+    }
+    let rewrite = state.config_update.clone();
+    let sandbox = state
+        .sandboxes
+        .get_mut(&key)
+        .ok_or_else(|| Status::not_found("absent"))?;
+    let rewrite = rewrite.ok_or_else(|| Status::failed_precondition("no policy to apply"))?;
+    rewrite(sandbox);
+    state.active_policy = None;
+    Ok(p::UpdateConfigResponse::default())
+}
+/// A running sandbox's new policy, which keeps the settings it started with,
+/// as OpenShell's check does: it may add filesystem paths, but not remove
+/// any, and may not change Landlock or process settings. The gateway stores
+/// it as the sandbox's next revision with the update's annotations, which it
+/// also records on the sandbox.
+fn update_policy(
+    state: &mut State,
+    key: &str,
+    policy: p::SandboxPolicy,
+    annotations: HashMap<String, String>,
+) -> Result<p::UpdateConfigResponse, Status> {
+    let sandbox = state
+        .sandboxes
+        .get_mut(key)
+        .ok_or_else(|| Status::not_found("absent"))?;
+    let created = sandbox
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.policy.clone())
+        .unwrap_or_default();
+    if created.landlock != policy.landlock {
+        return Err(Status::invalid_argument(
+            "landlock policy cannot be changed on a live sandbox (applied at startup)",
+        ));
+    }
+    if created.process != policy.process {
+        return Err(Status::invalid_argument(
+            "process policy cannot be changed on a live sandbox (applied at startup)",
+        ));
+    }
+    if let Some(started) = &created.filesystem {
+        let kept = policy.filesystem.as_ref().is_some_and(|new| {
+            new.include_workdir == started.include_workdir
+                && started
+                    .read_only
+                    .iter()
+                    .all(|path| new.read_only.contains(path))
+                && started
+                    .read_write
+                    .iter()
+                    .all(|path| new.read_write.contains(path))
+        });
+        if !kept {
+            return Err(Status::invalid_argument(
+                "filesystem paths cannot be removed on a live sandbox",
+            ));
+        }
+    }
+    let metadata = sandbox.metadata.as_mut().unwrap();
+    metadata.annotations.extend(annotations);
+    let annotations = metadata.annotations.clone();
+    let revisions = state
+        .policy_revisions
+        .entry(metadata.id.clone())
+        .or_default();
+    let version = revisions.last().map_or(2, |revision| revision.version + 1);
+    let policy_hash = policy_hash(&policy);
+    revisions.push(p::SandboxPolicyRevision {
+        version,
+        policy_hash: policy_hash.clone(),
+        policy: Some(policy),
+        status: state
+            .policy_loads
+            .pop_front()
+            .unwrap_or(p::PolicyStatus::Loaded) as i32,
+        ..Default::default()
+    });
+    state.effects += 1;
+    if std::mem::take(&mut state.lose_policy_update) {
+        return Err(Status::unavailable("secret-sentinel: update reply lost"));
+    }
+    Ok(p::UpdateConfigResponse {
+        version,
+        policy_hash,
+        annotations,
+        ..Default::default()
+    })
+}
+/// The policy a sandbox loads when it starts: the one it was created with,
+/// plus a baseline path that OpenShell adds when the policy allows network
+/// access.
+fn started(created: &p::SandboxPolicy) -> p::SandboxPolicy {
+    let mut policy = created.clone();
+    if !policy.network_policies.is_empty()
+        && let Some(fs) = &mut policy.filesystem
+        && !fs
+            .read_only
+            .iter()
+            .chain(&fs.read_write)
+            .any(|p| p == "/var/log")
+    {
+        fs.read_only.push("/var/log".into());
+    }
+    policy
+}
+/// OpenShell's hash of a policy's content, which ignores the order of its
+/// maps' entries.
+fn policy_hash(policy: &p::SandboxPolicy) -> String {
+    openshell_core::policy_identity::deterministic_policy_hash(policy)
+}
+/// The gateway exposes a live sandbox's service, or updates an exposed one in
+/// place.
+fn expose_service(
+    state: &mut State,
+    q: p::ExposeServiceRequest,
+) -> Result<p::ServiceEndpointResponse, Status> {
+    let workspace = workspace(&q.workspace_scope)?;
+    let sandbox = state
+        .sandboxes
+        .get(&format!("{workspace}/{}", q.sandbox))
+        .and_then(|sandbox| sandbox.metadata.clone())
+        .ok_or_else(|| Status::not_found("sandbox not found"))?;
+    store_service(state, &sandbox, q.name, q.target_port, q.authorization_mode)
+}
+/// The gateway checks an exposure's port and resolves its authorization mode,
+/// an omitted one to STRIP, as OpenShell's `validate_service_exposure_request`
+/// does.
+fn exposure_mode(
+    target_port: u32,
+    authorization_mode: i32,
+) -> Result<p::ServiceAuthorizationMode, Status> {
+    if target_port == 0 || target_port > u32::from(u16::MAX) {
+        return Err(Status::invalid_argument("target_port must be in 1..=65535"));
+    }
+    match p::ServiceAuthorizationMode::try_from(authorization_mode) {
+        Ok(p::ServiceAuthorizationMode::Unspecified) => Ok(p::ServiceAuthorizationMode::Strip),
+        Ok(mode) => Ok(mode),
+        Err(_) => Err(Status::invalid_argument("authorization_mode is invalid")),
+    }
+}
+/// The gateway stores a sandbox's service endpoint, at its creation or
+/// through ExposeService, as OpenShell's `expose_service_endpoint` does; an
+/// update keeps the endpoint's ID.
+fn store_service(
+    state: &mut State,
+    sandbox: &p::ObjectMeta,
+    name: String,
+    target_port: u32,
+    authorization_mode: i32,
+) -> Result<p::ServiceEndpointResponse, Status> {
+    let mode = exposure_mode(target_port, authorization_mode)?;
+    let key = (
+        sandbox.workspace.clone(),
+        sandbox.name.clone(),
+        name.clone(),
+    );
+    let metadata = match state.services.get(&key).and_then(|e| e.metadata.clone()) {
+        Some(mut metadata) => {
+            state.effects += 1;
+            metadata.resource_version += 1;
+            metadata
+        }
+        None => state.metadata(
+            format!("{}--{name}", sandbox.name),
+            sandbox.workspace.clone(),
+            HashMap::from([("sandbox".into(), sandbox.name.clone())]),
+        ),
+    };
+    let endpoint = p::ServiceEndpoint {
+        metadata: Some(metadata),
+        sandbox_id: sandbox.id.clone(),
+        sandbox: sandbox.name.clone(),
+        name,
+        target_port,
+        domain: true,
+        authorization_mode: mode as i32,
+    };
+    state.services.insert(key, endpoint.clone());
+    Ok(service_response(endpoint))
+}
+/// The gateway removes one service endpoint; with `allow_missing`, an absent
+/// endpoint is already gone rather than an error.
+fn delete_service(
+    state: &mut State,
+    q: p::DeleteServiceRequest,
+) -> Result<p::DeleteServiceResponse, Status> {
+    let workspace = workspace(&q.workspace_scope)?;
+    let outcome = if state
+        .services
+        .remove(&(workspace, q.sandbox, q.name))
+        .is_some()
+    {
+        state.effects += 1;
+        p::DeletionOutcome::Completed
+    } else if q.allow_missing {
+        p::DeletionOutcome::AlreadyAbsent
+    } else {
+        return Err(Status::not_found("service endpoint not found"));
+    };
+    Ok(p::DeleteServiceResponse {
+        outcome: outcome.into(),
+    })
+}
 fn policy_status(
     state: &mut State,
     q: &p::GetSandboxPolicyStatusRequest,
@@ -1051,30 +1423,30 @@ fn policy_status(
         .sandboxes
         .get(&format!("{}/{}", workspace(&q.workspace_scope)?, q.sandbox))
         .ok_or_else(|| Status::not_found("absent"))?;
-    let policy = state.active_policy.clone().or_else(|| {
-        let mut policy = sandbox.spec.as_ref().unwrap().policy.clone()?;
-        if !policy.network_policies.is_empty()
-            && let Some(fs) = &mut policy.filesystem
-            && !fs
-                .read_only
-                .iter()
-                .chain(&fs.read_write)
-                .any(|p| p == "/var/log")
-        {
-            fs.read_only.push("/var/log".into());
-        }
-        Some(policy)
-    });
-    // Like OpenShell's, the hash identifies the loaded policy's content.
-    let policy_hash = policy
-        .as_ref()
-        .map(|policy| {
-            use std::hash::{Hash, Hasher};
-            let mut hasher = std::hash::DefaultHasher::new();
-            prost::Message::encode_to_vec(policy).hash(&mut hasher);
-            format!("fixture:{:016x}", hasher.finish())
-        })
-        .unwrap_or_default();
+    // The latest revision an update stored, with the last one the sandbox
+    // loaded as its active version.
+    let revisions = state
+        .policy_revisions
+        .get(&sandbox.metadata.as_ref().unwrap().id)
+        .filter(|_| state.active_policy.is_none());
+    if let Some(latest) = revisions.and_then(|revisions| revisions.last()) {
+        let active_version = revisions
+            .into_iter()
+            .flatten()
+            .filter(|revision| revision.status == p::PolicyStatus::Loaded as i32)
+            .map(|revision| revision.version)
+            .max()
+            .unwrap_or(1);
+        return Ok(p::GetSandboxPolicyStatusResponse {
+            active_version,
+            revision: Some(latest.clone()),
+        });
+    }
+    let policy = state
+        .active_policy
+        .clone()
+        .or_else(|| sandbox.spec.as_ref().unwrap().policy.as_ref().map(started));
+    let policy_hash = policy.as_ref().map(policy_hash).unwrap_or_default();
     Ok(p::GetSandboxPolicyStatusResponse {
         active_version: 1,
         revision: Some(p::SandboxPolicyRevision {
@@ -1168,6 +1540,13 @@ impl tonic::server::ServerStreamingService<p::ExecSandboxRequest> for Exec {
             let running = requested_runtime
                 .as_ref()
                 .is_some_and(|id| state.fabric_runtimes.get(id) == Some(&sandbox_id));
+            let failed = requested_runtime
+                .as_ref()
+                .is_some_and(|id| state.fabric_failed.contains(id));
+            let held = state
+                .fabric_runtimes
+                .iter()
+                .any(|(id, sandbox)| sandbox == &sandbox_id && state.fabric_failed.contains(id));
             let mut error = None;
             let mut changed = None;
             let mut result = serde_json::Value::Null;
@@ -1179,7 +1558,23 @@ impl tonic::server::ServerStreamingService<p::ExecSandboxRequest> for Exec {
                         state.host_unavailable_starts -= 1;
                         error = Some(failure("host_unavailable", "transport", "none"));
                     } else if state.fabric_uncertain.contains(&sandbox_id) {
-                        error = Some(failure("runtime_exists", "start", "none"));
+                        error = Some(failure("start_uncertain", "start", "none"));
+                    } else if held {
+                        // A failed runtime's processes still hold the agent's
+                        // kept state, which Fabric refuses with no effects, or
+                        // without it, OpenClaw's Gateway ports, which fail the
+                        // start with unknown effects.
+                        let config = serde_json::from_slice::<serde_json::Value>(&request.stdin)
+                            .unwrap_or_default();
+                        if config["runtime"]["keep_state"] == true {
+                            error = Some(failure("state_in_use", "start", "none"));
+                        } else {
+                            state.fabric_uncertain.insert(sandbox_id.clone());
+                            error = Some(failure("start_failed", "start", "unknown"));
+                        }
+                    } else if state.state_in_use_starts > 0 {
+                        state.state_in_use_starts -= 1;
+                        error = Some(failure("state_in_use", "start", "none"));
                     } else if let Some(config) = (flag("--config") == Some("-"))
                         .then(|| serde_json::from_slice::<serde_json::Value>(&request.stdin).ok())
                         .flatten()
@@ -1238,7 +1633,7 @@ impl tonic::server::ServerStreamingService<p::ExecSandboxRequest> for Exec {
                     }
                 }
                 "invoke" => {
-                    if running {
+                    if running && !failed {
                         let input = serde_json::from_slice::<serde_json::Value>(&request.stdin)
                             .unwrap_or(serde_json::Value::Null);
                         result =
@@ -1248,8 +1643,15 @@ impl tonic::server::ServerStreamingService<p::ExecSandboxRequest> for Exec {
                     }
                 }
                 "stop" => {
-                    if let Some(runtime_id) = requested_runtime.filter(|_| running) {
+                    if running
+                        && requested_runtime
+                            .as_ref()
+                            .is_some_and(|id| state.busy_runtimes.contains(id))
+                    {
+                        error = Some(failure("runtime_busy", "stop", "none"));
+                    } else if let Some(runtime_id) = requested_runtime.filter(|_| running) {
                         state.fabric_runtimes.remove(&runtime_id);
+                        state.fabric_failed.remove(&runtime_id);
                         state.fabric_stopped.insert(sandbox_id.clone());
                         if !state.fabric_runtimes.values().any(|id| id == &sandbox_id) {
                             state.fabric_configurations.remove(&sandbox_id);
@@ -1266,7 +1668,7 @@ impl tonic::server::ServerStreamingService<p::ExecSandboxRequest> for Exec {
                     changed = Some(false);
                     let reason = match &requested_runtime {
                         None => None,
-                        Some(_) if !running => Some("runtime_unavailable".to_owned()),
+                        Some(_) if !running || failed => Some("runtime_unavailable".to_owned()),
                         Some(_) => state.fabric_check_reason.clone(),
                     };
                     let outcome = match reason.as_deref() {
@@ -1447,10 +1849,10 @@ pub fn contract_rows(
         .unwrap_or_default()
         .to_owned();
     let mut rows = Vec::new();
-    // Inference and web search resources expand to the profile and
-    // registration they own; registrations follow every profile.
+    // Inference and API resources expand to the profile and registration
+    // they own; registrations follow every profile.
     let mut registrations = Vec::new();
-    for kind in ["workspace", "inference", "web_search", "sandbox"] {
+    for kind in ["workspace", "inference", "api", "sandbox"] {
         if kind == "sandbox" {
             rows.append(&mut registrations);
         }
@@ -1535,7 +1937,7 @@ pub fn contract_rows(
             }
             let pair = match kind {
                 "inference" => nemoclaw_openshell::pairs::inference_rows(&row),
-                "web_search" => nemoclaw_openshell::pairs::web_search_rows(&row),
+                "api" => Some(nemoclaw_openshell::pairs::api_rows(&row)),
                 _ => {
                     rows.push((kind, row));
                     continue;

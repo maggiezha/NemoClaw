@@ -3,9 +3,11 @@
 //! SDK integration tests, linked into one binary so the SDK links once.
 //! Each file is a module; helpers under support/ are shared by all of them.
 
+mod apf_policy_authority;
 mod api_integration;
 #[path = "support/bundle.rs"]
 mod bundle;
+mod docker_desktop_publication;
 #[path = "support/examples.rs"]
 mod examples;
 #[cfg(unix)]
@@ -34,6 +36,8 @@ mod agent_runtimes;
 mod agent_tools;
 #[path = "application_container.rs"]
 mod application_container;
+#[path = "apply_outputs.rs"]
+mod apply_outputs;
 #[path = "compile.rs"]
 mod compile;
 #[path = "config.rs"]
@@ -64,8 +68,6 @@ mod discovery_graph;
 mod engine_endpoint;
 #[path = "error.rs"]
 mod error;
-#[path = "execution_settings.rs"]
-mod execution_settings;
 #[path = "explicit_hardware.rs"]
 mod explicit_hardware;
 #[path = "fabric_capabilities.rs"]
@@ -112,8 +114,12 @@ mod kubernetes_connection;
 mod kubernetes_corrupt_receipt;
 #[path = "kubernetes_expired_authentication.rs"]
 mod kubernetes_expired_authentication;
+#[path = "kubernetes_exposure.rs"]
+mod kubernetes_exposure;
 #[path = "kubernetes_gateway.rs"]
 mod kubernetes_gateway;
+#[path = "kubernetes_gateway_settings.rs"]
+mod kubernetes_gateway_settings;
 #[path = "kubernetes_inference.rs"]
 mod kubernetes_inference;
 #[path = "kubernetes_interruption.rs"]
@@ -132,6 +138,8 @@ mod kubernetes_receipt;
 mod kubernetes_storage;
 #[path = "managed_auth.rs"]
 mod managed_auth;
+#[path = "managed_engine_socket.rs"]
+mod managed_engine_socket;
 mod managed_gateway_config;
 #[path = "managed_hermes.rs"]
 mod managed_hermes;
@@ -153,10 +161,14 @@ mod native_inference;
 mod nemotron_serving;
 #[path = "network_config.rs"]
 mod network_config;
+#[path = "network_references.rs"]
+mod network_references;
 #[path = "observability.rs"]
 mod observability;
 #[path = "ollama_proxy.rs"]
 mod ollama_proxy;
+#[path = "plan_credentials.rs"]
+mod plan_credentials;
 #[path = "provider_references.rs"]
 mod provider_references;
 #[path = "reference_combinations.rs"]
@@ -169,6 +181,8 @@ mod refresh;
 mod replacement_cleanup;
 #[path = "resource_management.rs"]
 mod resource_management;
+#[path = "retargeting.rs"]
+mod retargeting;
 #[path = "runtime_boundaries.rs"]
 mod runtime_boundaries;
 #[path = "runtime_compile.rs"]

@@ -1,10 +1,10 @@
-# syntax=docker/dockerfile:1@sha256:4edf897a3ffa55b89f906fc8cc78afdb3f1834cc9c7083565e611a8a7d5fe99e
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # The runtime supervisor that the vLLM and Ollama images run, with the sources
 # they retain. Bake builds it for the host's platform only, so it never
 # compiles under emulation.
-ARG RUST_IMAGE=rust:1.99.1-bookworm@sha256:48b7f435b8fc6378ce43b44f15e3a47fd8919b2825f835c39bd4bd3da50af5b8
+ARG RUST_IMAGE=rust:1.100.0-bookworm@sha256:1b9dc70890ec494e466c87f5ad41ad544bfb30ea6acc99a3e068c47a4ae3f23e
 
 # The supervisor's Cargo package and its locked dependency sources, with their
 # licenses: the archive the runtime images retain and compile from.
@@ -28,16 +28,17 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner -cf - . \
       | gzip -n > /out/supervisor-source.tar.gz
 
-# Compile exactly the retained archive, offline, from its vendored sources.
+# Compile exactly the retained archive, offline, from its vendored sources, and
+# keep the notices of the Rust standard library the executable links.
 FROM ${RUST_IMAGE} AS build
 COPY --from=source /out/supervisor-source.tar.gz /out/supervisor-source.tar.gz
-RUN --mount=type=cache,target=/target \
-    set -eu; \
+RUN set -eu; \
     mkdir /workspace; \
     tar -xzf /out/supervisor-source.tar.gz -C /workspace; \
     cd /workspace; \
     cargo build --locked --offline --release -p nemoclaw-runtime --target-dir /target; \
-    install -m 0755 /target/release/nemoclaw-runtime /out/nemoclaw-runtime
+    install -m 0755 /target/release/nemoclaw-runtime /out/nemoclaw-runtime; \
+    install -m 0644 "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" /out/rust-COPYRIGHT-library.html
 
 # Keep the locked build inventory visible to image SBOM catalogers, which
 # cannot discover Rust dependencies from the stripped executable or tarball.

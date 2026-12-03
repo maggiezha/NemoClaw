@@ -29,8 +29,58 @@ pub type ValidateAttribute =
 
 /// Checks inputs that constrain each other: the known ones, and the names of
 /// those still unknown. Explains a rejection without echoing values.
-pub type ValidateInputs =
-    fn(known: &Row, unknown: &[&str]) -> Result<(), std::borrow::Cow<'static, str>>;
+pub type ValidateInputs = fn(known: &Row, unknown: &[&str]) -> Result<(), InputError>;
+
+/// Why inputs that constrain each other were rejected: the row field at fault,
+/// when one is, and an explanation that echoes no value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InputError {
+    /// The row field whose value is rejected; the diagnostic names the
+    /// OpenTofu attribute that holds it.
+    pub field: Option<&'static str>,
+    /// Nested attributes or blocks under the field's attribute that hold the
+    /// rejected value.
+    pub within: Vec<&'static str>,
+    pub reason: std::borrow::Cow<'static, str>,
+}
+
+impl InputError {
+    /// A rejection of the value in row `field`.
+    pub fn at(field: &'static str, reason: impl Into<std::borrow::Cow<'static, str>>) -> Self {
+        Self {
+            field: Some(field),
+            within: Vec::new(),
+            reason: reason.into(),
+        }
+    }
+    /// The rejection concerns `steps`, nested under the field's attribute.
+    pub fn within(mut self, steps: &[&'static str]) -> Self {
+        self.within.extend_from_slice(steps);
+        self
+    }
+}
+
+impl From<std::borrow::Cow<'static, str>> for InputError {
+    fn from(reason: std::borrow::Cow<'static, str>) -> Self {
+        Self {
+            field: None,
+            within: Vec::new(),
+            reason,
+        }
+    }
+}
+
+impl From<&'static str> for InputError {
+    fn from(reason: &'static str) -> Self {
+        std::borrow::Cow::Borrowed(reason).into()
+    }
+}
+
+impl From<String> for InputError {
+    fn from(reason: String) -> Self {
+        std::borrow::Cow::<'static, str>::Owned(reason).into()
+    }
+}
 
 /// Computes an attribute from the known inputs, given the names of those still
 /// unknown; `None` while the inputs it needs are unknown.
@@ -70,6 +120,9 @@ pub struct Definition {
     pub bound_fields: Vec<&'static str>,
     /// Attributes the backend observes, with their update planning rule.
     pub computed: Vec<(&'static str, PlanComputed)>,
+    /// Computed attributes, each with the mutable input it observes: a plan
+    /// that changes the input leaves the observation unknown until apply.
+    pub unknown_when_changed: Vec<(&'static str, &'static str)>,
     /// Computed attributes whose planned change requires replacement, such as
     /// an observation that the object can no longer run.
     pub replace_on_change: Vec<&'static str>,
@@ -102,6 +155,8 @@ pub struct Definition {
     /// Inputs the backend uses but does not observe, such as how to reach it.
     /// Observations and mutations keep the recorded or desired value.
     pub carried: Vec<&'static str>,
+    /// Attributes OpenTofu hides from plan and apply output.
+    pub sensitive: Vec<&'static str>,
 }
 
 impl Definition {
@@ -114,6 +169,7 @@ impl Definition {
             reset_when_omitted: Vec::new(),
             bound_fields: Vec::new(),
             computed: Vec::new(),
+            unknown_when_changed: Vec::new(),
             replace_on_change: Vec::new(),
             generated: Vec::new(),
             protection: Protection::None,
@@ -131,10 +187,15 @@ impl Definition {
             references: Vec::new(),
             schema_version: 0,
             carried: Vec::new(),
+            sensitive: Vec::new(),
         }
     }
     pub fn optional(mut self, fields: &[&'static str]) -> Self {
         self.optional.extend_from_slice(fields);
+        self
+    }
+    pub fn sensitive(mut self, names: &[&'static str]) -> Self {
+        self.sensitive.extend_from_slice(names);
         self
     }
     pub fn reset_when_omitted(mut self, fields: &[&'static str]) -> Self {
@@ -151,6 +212,10 @@ impl Definition {
     }
     pub fn computed(mut self, name: &'static str, plan: PlanComputed) -> Self {
         self.computed.push((name, plan));
+        self
+    }
+    pub fn unknown_when_changed(mut self, computed: &'static str, input: &'static str) -> Self {
+        self.unknown_when_changed.push((computed, input));
         self
     }
     pub fn generated(mut self, name: &'static str, generate: Generate) -> Self {
@@ -271,6 +336,21 @@ impl Definition {
         self.describe = Some(describe);
         self
     }
+    /// The OpenTofu attribute that holds row `field`: the typed input or the
+    /// `ref` input that carries it, or else the field itself.
+    pub fn attribute_of(&self, field: &'static str) -> &'static str {
+        self.structured
+            .iter()
+            .find(|structured| structured.field == field)
+            .map(|structured| structured.attribute)
+            .or_else(|| {
+                self.references
+                    .iter()
+                    .find(|reference| reference.fields.iter().any(|(_, row)| *row == field))
+                    .map(|reference| reference.attribute)
+            })
+            .unwrap_or(field)
+    }
     pub fn is_optional(&self, field: &str) -> bool {
         self.optional.contains(&field)
     }
@@ -332,6 +412,11 @@ pub fn plan_update(
     for (name, plan) in &definition.computed {
         if let Some(value) = plan(name, prior) {
             proposed.insert((*name).into(), value);
+        }
+    }
+    for (name, input) in &definition.unknown_when_changed {
+        if proposed.get(*input) != prior.get(*input) {
+            proposed.insert((*name).into(), Value::Unknown);
         }
     }
     let replacements = definition

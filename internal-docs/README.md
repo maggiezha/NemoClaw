@@ -5,7 +5,7 @@
 
 Use the [public guide](../docs/README.md) for deployment tasks. The pages here record maintainer procedures and design decisions; they are not published in the v1 reader navigation.
 
-## Contribute and Validate
+## Contributing and Validating
 
 | Task | Guide |
 |---|---|
@@ -13,11 +13,13 @@ Use the [public guide](../docs/README.md) for deployment tasks. The pages here r
 | Exercise OpenTofu and bundles with local fixtures | [Integration tests](contributing/integration-tests.md) |
 | Test explicitly owned live resources | [Live tests](contributing/live-tests.md) |
 | Stage a private v1 release | [Release staging](contributing/releases.md) |
+| Track changes between release candidates | [Release candidate notes](contributing/release-candidates.md) |
 | Write and reorganize guides | [Documentation contribution](contributing/documentation.md) |
 | Validate, preview, or publish the site | [Documentation build](contributing/documentation-build.md) |
 | Maintain generated schema and field reference | [Schema maintenance](contributing/configuration-schema.md) |
 | Maintain agent image pins, catalogs, and test fixtures | [Agent image maintenance](contributing/agent-image-maintenance.md) |
 | Assess image changes | [Image assessment](contributing/image-assessment.md) |
+| Review image licenses before a release | [Image licenses](contributing/image-licenses.md) |
 
 ## Design Decisions
 
@@ -31,6 +33,7 @@ Use the [public guide](../docs/README.md) for deployment tasks. The pages here r
 | Engine, network, and model placement | [Execution targets](design/execution-targets.md) |
 | Recipe artifacts | [Recipes](design/recipes.md) |
 | Generic container design | [Container contract](design/container-contract.md) |
+| Telemetry record and opt-out | [Telemetry](design/telemetry.md) |
 
 ## Source Notices and Fixtures
 

@@ -9,9 +9,10 @@
 
 use crate::scripted_tofu::{Scripted, placeholder_generations, plan_json};
 use nemoclaw_sdk::{
-    CancellationToken, InterfaceAccess, Outcome, SignIn, compile, config::Document,
+    CancellationToken, InterfaceAccess, Outcome, Progress, SignIn, compile, config::Document,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// Two sandboxes: OpenClaw with its dashboard, and Hermes with its API server
 /// and a disabled dashboard.
@@ -69,8 +70,10 @@ async fn apply_reports_each_enabled_interface_with_its_token_path_and_sign_in() 
                 sandbox: "assistant".into(),
                 interface: "dashboard".into(),
                 port: Some(18789),
+                // OpenClaw and Hermes keep their state, with the token, in
+                // the agent's folder.
                 token_path: Some(
-                    "/sandbox/artifacts/.fabric/openclaw/runtimes/rt-openclaw-1/interfaces/dashboard.token"
+                    "/sandbox/artifacts/.fabric/state/nvidia.fabric.openclaw/main/interfaces/dashboard.token"
                         .into()
                 ),
                     sign_in: SignIn::TokenInUrlFragment,
@@ -80,7 +83,6 @@ async fn apply_reports_each_enabled_interface_with_its_token_path_and_sign_in() 
                 sandbox: "reviewer".into(),
                 interface: "api".into(),
                 port: Some(8642),
-                // Hermes keeps its state, with the token, in the agent's folder.
                 token_path: Some(
                     "/sandbox/artifacts/.fabric/state/nvidia.fabric.hermes/main/interfaces/api.token"
                         .into()
@@ -122,8 +124,12 @@ async fn an_agent_that_keeps_its_state_reports_its_token_without_a_runtime_id() 
         .iter()
         .find(|access| access.sandbox == "assistant")
         .unwrap();
-    assert_eq!(openclaw.token_path, None);
-    // The terminal command names no token file, so it needs no runtime ID.
+    assert_eq!(
+        openclaw.token_path.as_deref(),
+        Some(
+            "/sandbox/artifacts/.fabric/state/nvidia.fabric.openclaw/main/interfaces/dashboard.token"
+        )
+    );
     assert_eq!(
         openclaw.terminal.as_deref(),
         Some("openclaw tui --url ws://127.0.0.1:18789 --token TOKEN")
@@ -159,6 +165,42 @@ async fn an_interface_without_a_token_reports_no_token_path() {
     );
 }
 
+/// Hermes's terminal interface, experimental in Fabric, is reached through
+/// Fabric's attach helper in the sandbox, which reads the runtime's attachment
+/// file and token itself, so it needs no forward and no token from the person.
+/// Hermes keeps its state, so the file's path is known without a runtime ID.
+#[tokio::test]
+async fn hermes_terminal_reports_the_attach_command_for_its_kept_attachment_file() {
+    let mut value = serde_json::to_value(document()).unwrap();
+    value["spec"]["sandboxes"]["reviewer"]["harness"]["settings"] =
+        json!({"interfaces": {"dashboard": {"port": 9119}, "terminal": {"port": 9119}}});
+    let document = Document::parse(serde_json::to_vec(&value).unwrap().as_slice()).unwrap();
+    let result = apply(
+        &document,
+        &[("assistant", "rt-openclaw-1"), ("reviewer", "")],
+    )
+    .await;
+    let terminal = result
+        .interfaces
+        .iter()
+        .find(|access| access.sandbox == "reviewer" && access.interface == "terminal")
+        .unwrap();
+    assert_eq!(
+        *terminal,
+        InterfaceAccess {
+            sandbox: "reviewer".into(),
+            interface: "terminal".into(),
+            port: None,
+            token_path: None,
+            sign_in: SignIn::TerminalCommand,
+            terminal: Some(
+                "/opt/fabric/bin/python -m nemo_fabric_adapters.hermes.terminal --connection /sandbox/artifacts/.fabric/state/nvidia.fabric.hermes/main/interfaces/tui.json"
+                    .into()
+            ),
+        }
+    );
+}
+
 /// Without interfaces, the result has none and its JSON omits the key.
 #[tokio::test]
 async fn a_deployment_without_interfaces_reports_none() {
@@ -175,5 +217,49 @@ async fn a_deployment_without_interfaces_reports_none() {
             .unwrap()
             .get("interfaces")
             .is_none()
+    );
+}
+
+/// A changed post-apply binding leaves an adapter's kept-state token in its
+/// agent directory.
+#[tokio::test]
+async fn apply_reports_current_runtime_access_after_binding_changes() {
+    let document = document();
+    let scripted = Arc::new(Scripted::new());
+    let declared = compile::targets(&document, &placeholder_generations()).unwrap();
+    scripted.set("root.apply.plan", plan_json(&declared, "create"));
+    let old = agents_state(&[("assistant", "openclaw-old"), ("reviewer", "hermes-old")]);
+    scripted.set("root.state", &old);
+    let deployment = scripted.deployment(&scripted.path("unused-kubeconfig"));
+    let cancel = CancellationToken::new();
+    deployment.apply(&document, &cancel).await.unwrap();
+    let access = |result: &nemoclaw_sdk::OperationResult, sandbox: &str| {
+        result
+            .interfaces
+            .iter()
+            .find(|access| access.sandbox == sandbox)
+            .unwrap()
+            .clone()
+    };
+    let declared = compile::targets(&document, &scripted.generations()).unwrap();
+    scripted.set("root.apply.plan", plan_json(&declared, "no-op"));
+    let updating = Arc::clone(&scripted);
+    let replacement = agents_state(&[("assistant", "openclaw-new"), ("reviewer", "hermes-new")]);
+    let replacing = deployment.with_progress(Arc::new(move |event| {
+        if event == Progress::Applying {
+            updating.set("root.state", &replacement);
+        }
+    }));
+    let after = replacing.apply(&document, &cancel).await.unwrap();
+    assert_eq!(after.outcome, Outcome::Succeeded);
+    assert_eq!(
+        access(&after, "assistant").token_path.as_deref(),
+        Some(
+            "/sandbox/artifacts/.fabric/state/nvidia.fabric.openclaw/main/interfaces/dashboard.token"
+        )
+    );
+    assert_eq!(
+        access(&after, "reviewer").token_path.as_deref(),
+        Some("/sandbox/artifacts/.fabric/state/nvidia.fabric.hermes/main/interfaces/api.token")
     );
 }

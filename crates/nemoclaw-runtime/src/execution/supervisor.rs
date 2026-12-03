@@ -34,7 +34,7 @@ pub(crate) async fn supervise(
         tokio::select! {
             ()=cancel.cancelled()=>break Err(Error::Conflict("runtime stopped by operator; persistent data retained")),
             ()=monitors.trip.cancelled()=>break Err(Error::Conflict("memory protection tripped by operator; reapply required")),
-            _=child.wait()=>break Err(Error::Conflict("managed service process exited; inspect retained logs and reapply")),
+            _=child.wait()=>break Err(Error::Exited(None)),
             Some(true)=monitors.ready.recv()=>{
                 ready=true;
                 if let Err(error)=(monitors.report)("ready","managed service readiness confirmed",child.id().unwrap_or(0)) {break Err(error);}
@@ -65,4 +65,34 @@ pub(crate) async fn terminate(child: &mut dyn ChildWrapper) {
     // The group belongs to this runtime only. Workers may outlive the API
     // process; select by this established group, never a process name.
     let _ = child.start_kill();
+}
+
+/// Supervise the backend while the filter serves its published port. The filter
+/// stops only by failing, which leaves the backend unreachable, so the backend
+/// stops too; when supervision ends first, the filter stops before this returns.
+pub(crate) async fn with_filter(
+    policy: Policy,
+    child: &mut dyn ChildWrapper,
+    monitors: Monitors<'_>,
+    cancel: &CancellationToken,
+    mut filter: tokio::task::JoinHandle<std::convert::Infallible>,
+) -> Result<(), Error> {
+    let supervised = tokio::select! {
+        result = supervise(policy, &mut *child, monitors, cancel) => Some(result),
+        _ = &mut filter => None,
+    };
+    match supervised {
+        Some(result) => {
+            filter.abort();
+            // Cancellation completes once the listener and connections close.
+            let _ = filter.await;
+            result
+        }
+        None => {
+            terminate(child).await;
+            Err(Error::Conflict(
+                "inference route filter failed; managed service stopped; reapply required",
+            ))
+        }
+    }
 }

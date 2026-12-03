@@ -12,7 +12,6 @@ use crate::{
     services::contract::{InstallPlan, Installer, RemovePlan},
 };
 pub use execution::{ContainerExecution, ContainerReadiness};
-pub(crate) use limits::DEFAULT_MEMORY_LIMIT_GIB;
 pub use limits::{ServiceContainer, ServiceIpc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -184,8 +183,8 @@ impl Service {
     ) -> Result<&crate::config::ManagedGateway, ConfigError> {
         let gateway = document.spec.gateway.managed()?;
         require(
-            gateway.runtime.provider == crate::config::ComputeDriver::Docker
-                && gateway.engine.starts_with("unix:///"),
+            gateway.compute_driver() == crate::config::ComputeDriver::Docker
+                && crate::config::engine_socket(gateway.engine()).is_some(),
             "container requires a managed local Docker gateway",
         )?;
         Ok(gateway)
@@ -206,9 +205,9 @@ impl Installer for Service {
         let gateway = Self::gateway(document)?;
         let resources = self.container.resources()?;
         let process = Process {
-            engine: gateway.engine.clone(),
+            engine: gateway.engine().to_owned(),
             image: self.image.clone(),
-            network_cidr: gateway.network_cidr.clone(),
+            network_cidr: gateway.network_cidr().to_owned(),
             image_owned: Some(ImageLaunch {
                 user: self.user.clone(),
                 environment: self.environment.clone(),
@@ -226,7 +225,7 @@ impl Installer for Service {
             host_ipc: resources.host_ipc,
             memory_bytes: resources.memory_bytes,
             cpu_limit_millis: resources.cpu_limit_millis,
-            gpu: self.container.gpu,
+            gpus: resources.gpus,
             ..Process::default()
         };
         let spec = base::specification(

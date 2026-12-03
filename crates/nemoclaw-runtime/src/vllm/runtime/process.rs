@@ -10,12 +10,15 @@ pub(crate) struct Readiness {
     credential: Option<String>,
     interval: Duration,
 }
+#[cfg(test)]
+use crate::execution::output::OUTPUT_LIMIT;
+use crate::execution::output::Output;
 pub(crate) fn launch(
     service: &Service,
     prepared: &PreparedModel,
     total_memory: u64,
     credential: Option<String>,
-) -> Result<(CommandWrap, Readiness), Error> {
+) -> Result<(CommandWrap, Readiness, Output), Error> {
     if service.authentication.is_some() != credential.is_some() {
         return Err(Error::State(
             "managed authentication credential is missing or unexpected",
@@ -28,6 +31,13 @@ pub(crate) fn launch(
             .ok_or(Error::State("invalid model storage path"))?,
         total_memory,
     )?;
+    // One pipe for both streams keeps vLLM's order of log lines and tracebacks.
+    let (reader, writer) =
+        std::io::pipe().map_err(|_| Error::State("cannot create the inference output pipe"))?;
+    let errors = writer
+        .try_clone()
+        .map_err(|_| Error::State("cannot create the inference output pipe"))?;
+    let output = Output::start(reader, credential.clone());
     let command = CommandWrap::with_new("python3", |cmd| {
         cmd.env_remove("VLLM_API_KEY")
             .env_remove(crate::INFERENCE_KEY_ENV);
@@ -37,8 +47,8 @@ pub(crate) fn launch(
         cmd.args(arguments)
             .envs(&prepared.environment)
             .stdin(Stdio::null())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            .stdout(writer)
+            .stderr(errors);
     });
     Ok((
         command,
@@ -55,6 +65,7 @@ pub(crate) fn launch(
             credential,
             interval: Duration::from_secs(5),
         },
+        output,
     ))
 }
 pub(crate) async fn wait_ready(
@@ -95,7 +106,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut service = crate::fixture();
         service.authentication = Some(crate::vllm::ServiceAuthentication::Bearer);
-        let key = super::super::authentication::load(root.path()).unwrap();
+        let key = crate::execution::authentication::load(root.path()).unwrap();
         let bin = root.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let python = bin.join("python3");
@@ -121,7 +132,7 @@ mod tests {
             .into(),
         };
         assert!(launch(&service, &prepared, 121 * crate::hardware::GIB, None).is_err());
-        let (mut command, mut readiness) = launch(
+        let (mut command, mut readiness, _) = launch(
             &service,
             &prepared,
             121 * crate::hardware::GIB,
@@ -154,6 +165,142 @@ mod tests {
         assert_eq!(
             *seen.lock().unwrap(),
             [("GET".to_owned(), "/v1/models".to_owned(), true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn vllm_keeps_its_compile_and_autotune_caches_on_the_model_volume() {
+        let root = tempfile::tempdir().unwrap();
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // A fake vLLM exits successfully only when its caches are on /data,
+        // the retained model volume.
+        crate::executable::write_executable(
+            &bin.join("python3"),
+            "#!/bin/sh\ntest \"$VLLM_CACHE_ROOT\" = /data/vllm-cache || { echo \"VLLM_CACHE_ROOT=$VLLM_CACHE_ROOT\"; exit 1; }\ntest \"$VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR\" = /data/vllm-cache/flashinfer-autotune || { echo \"VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=$VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR\"; exit 1; }\n",
+        );
+        let mut environment = super::super::recipe::serving_environment();
+        environment.insert("PATH".into(), bin.into_os_string());
+        let prepared = PreparedModel {
+            model: root.path().join("model"),
+            environment,
+        };
+        let (mut command, _, output) = launch(
+            &crate::fixture(),
+            &prepared,
+            121 * crate::hardware::GIB,
+            None,
+        )
+        .unwrap();
+        let mut child = command.spawn().unwrap();
+        // The command keeps the output pipe's writer open until dropped.
+        drop(command);
+        let status = child.wait().await.unwrap();
+        let result = output
+            .explain(if status.success() {
+                Ok(())
+            } else {
+                Err(Error::Exited(None))
+            })
+            .await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// Run `script` as a fake vLLM under the supervisor until it exits, and
+    /// return the error the runtime reports and the bearer key, if any.
+    async fn exit_error(script: &str, bearer: bool) -> (String, Option<String>) {
+        use crate::execution::supervisor::{self, Monitors};
+        use process_wrap::tokio::{KillOnDrop, ProcessGroup};
+        let root = tempfile::tempdir().unwrap();
+        let mut service = crate::fixture();
+        let key = bearer.then(|| {
+            service.authentication = Some(crate::vllm::ServiceAuthentication::Bearer);
+            crate::execution::authentication::load(root.path()).unwrap()
+        });
+        let bin = root.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        crate::executable::write_executable(&bin.join("python3"), script);
+        let prepared = PreparedModel {
+            model: root.path().join("model"),
+            environment: [("PATH".into(), bin.into_os_string())].into(),
+        };
+        let (mut command, _, output) =
+            launch(&service, &prepared, 121 * crate::hardware::GIB, key.clone()).unwrap();
+        command.wrap(KillOnDrop).wrap(ProcessGroup::leader());
+        let mut child = command.spawn().unwrap();
+        drop(command);
+        let (_samples_tx, samples) = tokio::sync::mpsc::channel(1);
+        let (_ready_tx, ready) = tokio::sync::mpsc::channel(1);
+        let result = supervisor::supervise(
+            supervisor::Policy {
+                startup_timeout: Duration::from_secs(60),
+                protection: crate::hardware::ProtectionPolicy::new(
+                    8 * crate::hardware::GIB,
+                    3 * crate::hardware::GIB,
+                    12 * crate::hardware::GIB,
+                    5,
+                )
+                .unwrap(),
+            },
+            child.as_mut(),
+            Monitors {
+                samples,
+                ready,
+                trip: crate::CancellationToken::new(),
+                report: &|_, _, _| Ok(()),
+            },
+            &crate::CancellationToken::new(),
+        )
+        .await;
+        let error = tokio::time::timeout(Duration::from_secs(3), output.explain(result))
+            .await
+            .expect("stopping the process group closes the output")
+            .unwrap_err()
+            .to_string();
+        (error, key)
+    }
+
+    const EXITED: &str = "managed service process exited; its final output follows, and the container log has all of it; correct the cause and reapply:";
+
+    #[tokio::test]
+    async fn an_exit_error_carries_vllms_whole_short_output() {
+        let (error, _) = exit_error(
+            "#!/bin/sh\necho 'INFO starting'\necho 'ValueError: Total number of attention heads (14) must be divisible by tensor parallel size (4).' >&2\nexit 1\n",
+            false,
+        )
+        .await;
+        assert_eq!(
+            error,
+            format!(
+                "{EXITED}\nINFO starting\nValueError: Total number of attention heads (14) must be divisible by tensor parallel size (4)."
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn an_exit_error_carries_the_end_of_vllms_output_without_its_key() {
+        // A fake vLLM: a worker that keeps the output open, more log lines
+        // than the error keeps, its key, and a startup error on each stream.
+        let (error, key) = exit_error(
+            "#!/bin/sh\n/bin/sleep 100 &\ni=0\nwhile [ $i -lt 120 ]; do echo \"INFO loading line $i of a fake vLLM start that writes more than the error keeps\"; i=$((i+1)); done\necho \"(EngineCore pid=7) worker saw key $VLLM_API_KEY\"\necho 'ValueError: Total number of attention heads (14) must be divisible by tensor parallel size (4).' >&2\nexit 1\n",
+            true,
+        )
+        .await;
+        let (message, final_output) = error.split_once('\n').expect("the error carries output");
+        assert_eq!(message, EXITED);
+        assert!(
+            final_output.ends_with("worker saw key [redacted]\nValueError: Total number of attention heads (14) must be divisible by tensor parallel size (4)."),
+            "{final_output}"
+        );
+        assert!(
+            !error.contains(&key.unwrap()),
+            "the error must not carry the key"
+        );
+        assert!(final_output.len() <= OUTPUT_LIMIT, "{}", final_output.len());
+        assert!(
+            final_output.starts_with("INFO loading line ")
+                && !final_output.contains("INFO loading line 0 "),
+            "the error keeps whole lines from the end: {final_output}"
         );
     }
 

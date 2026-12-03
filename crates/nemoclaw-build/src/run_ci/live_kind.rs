@@ -5,10 +5,11 @@
 //!
 //! The pinned kind executable is downloaded by checksum. The cluster gets
 //! the pinned Agent Sandbox release, as a platform would provide it; the
-//! SDK under test installs nothing cluster-wide. The tests verify the native
-//! bundle and run its OpenTofu and providers without a Helm executable. The
-//! kind case pulls its agent image from a registry this run owns, with a
-//! login, so it needs the pull Secret the case creates.
+//! SDK under test installs nothing cluster-wide. While the cluster is
+//! prepared, the node pulls the pinned images that the cases' pods run. The
+//! tests verify the native bundle and run its OpenTofu and providers without
+//! a Helm executable. The kind case pulls its agent image from a registry
+//! this run owns, with a login, so it needs the pull Secret the case creates.
 
 use super::*;
 use nemoclaw_build::ci::live;
@@ -113,13 +114,17 @@ pub(super) async fn run_live_kind(
         ])
         .arg("--kubeconfig")
         .arg(&kubeconfig))?;
+    // The pinned images the cases' pods run, pulled into the node while the
+    // rest of the cluster is prepared, so no case waits on a registry.
+    let node_container = format!("{name}-control-plane");
+    let pulls = Pulls::start(pins, &node_container)?;
+
     // Install Agent Sandbox with the node's own kubectl, as cluster setup.
     let manifest = download(&Artifact {
         url: AGENT_SANDBOX_URL.into(),
         sha256: AGENT_SANDBOX_SHA256.into(),
     })
     .await?;
-    let node_container = format!("{name}-control-plane");
     let kubectl = |args: &[&str]| -> Command {
         let mut command = Command::new("docker");
         command
@@ -209,6 +214,9 @@ pub(super) async fn run_live_kind(
     let pushed = registry
         .push(&node_container, &image, &metadata, &pushed_metadata)
         .await?;
+    // The host reaches the node at its address on the kind network, where a
+    // NodePort Service publishes a case's gateway.
+    let node = node_address(&node_container)?;
 
     // Each kind HCL E2E case, bound to this cluster and agent image in new
     // namespaces, runs as its own nextest command: `hcl_live::case` runs one
@@ -220,6 +228,7 @@ pub(super) async fn run_live_kind(
     let junit = Path::new("target").join("nextest").join(profile).join(file);
     let mut reports = Vec::new();
     let mut result = Ok(());
+    pulls.wait()?;
     for case_name in &cases {
         let case = inputs.path().join(format!("{case_name}.yaml"));
         let mut namespace = [0u8; 6];
@@ -232,7 +241,7 @@ pub(super) async fn run_live_kind(
                         .join(format!("{case_name}.yaml")),
                 )?,
                 &live::uuid()?,
-                &format!("https://127.0.0.1:{}", live::free_port()?),
+                node,
                 &format!("nc-hcl-{}", nemoclaw_build::hex(&namespace)),
                 &format!("kind-{name}"),
                 &pushed,
@@ -298,31 +307,54 @@ pub(super) async fn run_live_kind(
     result
 }
 
+/// The endpoint's scheme and host in a case whose NodePort Service publishes
+/// the gateway. The case's node port stays.
+const PUBLISHED_ENDPOINT: &str = "https://192.0.2.1:";
+
+/// The node's IPv4 address on its Docker network.
+fn node_address(container: &str) -> Result<std::net::Ipv4Addr> {
+    let output = Command::new("docker")
+        .args([
+            "inspect",
+            "--format",
+            "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}",
+            container,
+        ])
+        .stdin(Stdio::null())
+        .output()?;
+    String::from_utf8(output.stdout)?
+        .split_whitespace()
+        .find_map(|address| address.parse().ok())
+        .ok_or_else(|| format!("cannot read the address of {container}").into())
+}
+
 /// The kind case bound to one run: its UID, which is also its token audience,
-/// gateway endpoint, namespace (which also names the stub model's and the
-/// issuer's), kubeconfig context, agent image in the run's registry, and
-/// harness.
+/// namespace (which also names the stub model's and the issuer's), kubeconfig
+/// context, agent image in the run's registry, and harness. A case whose
+/// NodePort Service publishes the gateway names the node's address; another
+/// names no endpoint, since each command forwards its own free port.
 fn kind_case(
     template: &str,
     uid: &str,
-    endpoint: &str,
+    node: std::net::Ipv4Addr,
     namespace: &str,
     context: &str,
     image: &str,
     harness: &str,
 ) -> Result<String> {
     let zero = format!("nc-registry:5000/agent@sha256:{}", "0".repeat(64));
-    Ok(live::bind_case(
-        template,
-        &[
-            ("3f6d2b8e-1c4a-4e7f-9b2d-5a8c0e1f7d36", uid),
-            ("https://127.0.0.1:17701", endpoint),
-            ("nc-hcl-kind", namespace),
-            ("kind-nemoclaw", context),
-            (&zero, image),
-            ("nvidia.fabric.openclaw", harness),
-        ],
-    )?)
+    let published = format!("https://{node}:");
+    let mut bindings = vec![("3f6d2b8e-1c4a-4e7f-9b2d-5a8c0e1f7d36", uid)];
+    if template.contains(PUBLISHED_ENDPOINT) {
+        bindings.push((PUBLISHED_ENDPOINT, &published));
+    }
+    bindings.extend([
+        ("nc-hcl-kind", namespace),
+        ("kind-nemoclaw", context),
+        (zero.as_str(), image),
+        ("nvidia.fabric.openclaw", harness),
+    ]);
+    Ok(live::bind_case(template, &bindings)?)
 }
 
 /// The registry credentials a pull of pushed images uses, as for
@@ -417,6 +449,62 @@ fn load_archived_agent(kind: &Path, name: &str, images: &Path, inputs: &Path) ->
     Ok(digest)
 }
 
+/// The pinned images that every kind case's pods run: the gateway, the
+/// sandbox supervisor and runtime, and the development issuer, which the
+/// kind module's stub model also runs. Pulled by the first case, they took
+/// 12 s or more of its time.
+const PULLED: [&str; 4] = [
+    "gateway",
+    "supervisor",
+    "sandboxRuntime",
+    "developmentIssuer",
+];
+
+/// Pulls of the pinned images into the node, each its own process, so they run
+/// beside the rest of the cluster setup. The node's kubelet then finds each
+/// image present, as a sandbox finds the agent image. A pull still running when
+/// dropped is stopped.
+struct Pulls(Vec<(String, std::process::Child)>);
+
+impl Pulls {
+    fn start(pins: &Pins, node: &str) -> Result<Self> {
+        let mut pulls = Self(Vec::new());
+        for name in PULLED {
+            let image = pins
+                .images
+                .get(name)
+                .ok_or_else(|| format!("versions.json has no {name} image"))?;
+            let child = Command::new("docker")
+                .args(["exec", node, "crictl", "pull", image])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()?;
+            pulls.0.push((image.clone(), child));
+        }
+        Ok(pulls)
+    }
+
+    /// Wait for every pull, failing on the first that failed.
+    fn wait(mut self) -> Result<()> {
+        while !self.0.is_empty() {
+            let (image, mut child) = self.0.remove(0);
+            if !child.wait()?.success() {
+                return Err(format!("cannot pull {image} into the kind node").into());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pulls {
+    fn drop(&mut self) {
+        for (_, child) in &mut self.0 {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 /// Removes the agent image this run built.
 struct ImagesCleanup(String);
 
@@ -438,18 +526,21 @@ mod tests {
 
     #[test]
     fn the_kind_cases_bind_their_cluster_namespace_and_image() {
+        let node = std::net::Ipv4Addr::new(172, 18, 0, 9);
         let development =
             include_str!("../../../nemoclaw-e2e/cases/kind-kubernetes-development.yaml");
         let bound = kind_case(
             development,
             "u-1",
-            "https://127.0.0.1:1",
+            node,
             "nc-n",
             "kind-c",
             "nc-registry-1:5000/agent@sha256:1",
             "h",
         )
         .unwrap();
+        // An unpublished gateway names no endpoint or port.
+        assert!(!bound.contains("127.0.0.1") && !bound.contains("172.18.0.9"));
         assert!(bound.contains("http://model.nc-n-model.svc.cluster.local:8000/v1"));
         assert!(!bound.contains("nc-hcl-kind") && !bound.contains("@sha256:0000"));
 
@@ -457,14 +548,16 @@ mod tests {
         let bound = kind_case(
             template,
             "u-1",
-            "https://127.0.0.1:1",
+            node,
             "nc-n",
             "kind-c",
             "nc-registry-1:5000/agent@sha256:1",
             "h",
         )
         .unwrap();
-        assert!(bound.contains("      namespace: nc-n\n"));
+        // A published gateway's endpoint names the node, at the case's port.
+        assert!(bound.contains("          endpoint: https://172.18.0.9:30080\n"));
+        assert!(bound.contains("        namespace: nc-n\n"));
         assert!(bound.contains("http://model.nc-n-model.svc.cluster.local:8000/v1"));
         assert!(bound.contains("https://issuer-oidc.nc-n-issuer.svc.cluster.local:8443"));
         assert!(bound.contains("        audience: u-1\n"));

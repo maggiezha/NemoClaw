@@ -34,6 +34,12 @@ pub struct Spec {
     pub image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<Process>,
+    /// Whether the gateway sends OpenShell telemetry, decided when the
+    /// deployment is compiled and recorded with the gateway, so a later run
+    /// with another switch value reproduces it. A gateway recorded before
+    /// NemoClaw set it has none, and its container keeps OpenShell's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<bool>,
 }
 
 /// Package-neutral container process compiled by a service installer.
@@ -65,7 +71,19 @@ pub struct Process {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_limit_millis: Option<u32>,
     pub memory_bytes: u64,
-    pub gpu: bool,
+    pub gpus: Gpus,
+}
+
+/// The GPUs a container gets.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Gpus {
+    #[default]
+    None,
+    /// Every GPU on the engine.
+    All,
+    /// These GPUs, by UUID or index, as `nvidia-smi` names them.
+    Devices(Vec<String>),
 }
 
 /// Launch settings when the image owns its entrypoint, command, and health check.
@@ -81,8 +99,6 @@ pub struct ImageLaunch {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub ulimits: std::collections::BTreeMap<String, i64>,
 }
-/// CFS period for container CPU limits, matching kubelet and `docker --cpus`.
-pub(crate) const CPU_PERIOD_MICROS: u64 = 100_000;
 /// The supervisor every managed vLLM and Ollama image runs.
 pub const RUNTIME_ENTRYPOINT: &str = "/usr/local/bin/nemoclaw-runtime";
 /// Where a runtime keeps its data, such as downloaded models.
@@ -96,13 +112,6 @@ pub const RUNTIME_ULIMITS: [(&str, i64); 2] = [("memlock", -1), ("stack", 67_108
 pub fn default_shared_memory_bytes() -> u64 {
     crate::services::installers::vllm::ServiceContainer::resources(None).shared_memory_bytes
 }
-/// The kernel's minimum CFS quota; kubelet raises smaller CPU limits to it.
-const MIN_CPU_QUOTA_MICROS: u64 = 1000;
-
-/// CFS quota per [`CPU_PERIOD_MICROS`] for a CPU limit in millicores.
-pub(crate) fn cpu_quota_micros(limit_millis: u32) -> u64 {
-    (u64::from(limit_millis) * CPU_PERIOD_MICROS / 1000).max(MIN_CPU_QUOTA_MICROS)
-}
 /// Data source computing a Docker gateway container's launch.
 pub const GATEWAY_RUNTIME_DATA_SOURCE: &str = "gateway_runtime";
 /// Process launch of a gateway container.
@@ -112,7 +121,13 @@ pub struct GatewayLaunch {
     pub command: Vec<String>,
     pub env: Vec<String>,
 }
-fn gateway_launch(driver: ComputeDriver, name: &str, port: u16, data_path: &str) -> GatewayLaunch {
+fn gateway_launch(
+    driver: ComputeDriver,
+    name: &str,
+    port: u16,
+    data_path: &str,
+    telemetry: Option<bool>,
+) -> GatewayLaunch {
     // Docker publishes the port from the gateway network; Podman uses host networking.
     let bind_address = if driver == ComputeDriver::Docker {
         "0.0.0.0"
@@ -131,11 +146,23 @@ fn gateway_launch(driver: ComputeDriver, name: &str, port: u16, data_path: &str)
             "--port".into(),
             port.to_string(),
         ],
-        env: vec![
+        env: [
             format!("XDG_STATE_HOME={data_path}/state"),
             format!("OPENSHELL_DB_URL=sqlite:{data_path}/gateway.db"),
-        ],
+        ]
+        .into_iter()
+        .chain(telemetry.map(|enabled| format!("{OPENSHELL_TELEMETRY_ENV}={enabled}")))
+        .collect(),
     }
+}
+/// OpenShell's telemetry switch; the gateway passes it on to each sandbox.
+pub const OPENSHELL_TELEMETRY_ENV: &str = "OPENSHELL_TELEMETRY_ENABLED";
+/// Whether a gateway NemoClaw compiles now sends OpenShell telemetry: it
+/// follows NemoClaw's own telemetry, on unless the off switch or a CI variable
+/// is set ([`crate::telemetry::suppressed`]). Read when the deployment is
+/// compiled, never by the provider.
+pub fn gateway_telemetry_enabled() -> bool {
+    !crate::telemetry::suppressed()
 }
 /// Launch a Docker gateway container from its name, endpoint, and the data
 /// path its storage returns.
@@ -146,6 +173,7 @@ pub fn docker_gateway_launch(
     name: &str,
     endpoint: &str,
     data_path: &str,
+    telemetry: Option<bool>,
 ) -> Result<GatewayLaunch, Error> {
     check_gateway_attribute("name", name).map_err(|_| {
         Error::Conflict(
@@ -170,7 +198,13 @@ pub fn docker_gateway_launch(
             "data_path must be an absolute path without parent segments or whitespace",
         ));
     }
-    Ok(gateway_launch(ComputeDriver::Docker, name, port, data_path))
+    Ok(gateway_launch(
+        ComputeDriver::Docker,
+        name,
+        port,
+        data_path,
+        telemetry,
+    ))
 }
 /// Resource attributes of a managed gateway and its storage.
 pub const GATEWAY_ATTRIBUTES: [&str; 8] = [
@@ -186,9 +220,16 @@ pub const GATEWAY_ATTRIBUTES: [&str; 8] = [
 /// Authored OpenShell gateway settings, as JSON, when the deployment sets
 /// them; absent otherwise.
 pub const CONFIG_ATTRIBUTE: &str = "gateway_config";
+/// APF's connection settings, as JSON, when the deployment has NemoClaw
+/// register APF with a Docker gateway; absent otherwise.
+pub const APF_ATTRIBUTE: &str = "apf_registration";
+/// Whether the gateway sends OpenShell telemetry, `true` or `false`, as the
+/// deployment decided when it was compiled; absent for a gateway recorded
+/// before NemoClaw set it.
+pub const TELEMETRY_ATTRIBUTE: &str = "openshell_telemetry";
 /// Docker gateway data does not depend on the listen port, so its storage
-/// records this endpoint instead of the gateway's.
-const DOCKER_STORAGE_ENDPOINT: &str = "http://127.0.0.1:8080";
+/// records this port instead of the gateway's.
+const DOCKER_STORAGE_PORT: u16 = 8080;
 
 /// Check one gateway attribute, explaining a rejected value without echoing it.
 pub fn check_gateway_attribute(attribute: &str, value: &str) -> Result<(), &'static str> {
@@ -203,9 +244,10 @@ pub fn check_gateway_attribute(attribute: &str, value: &str) -> Result<(), &'sta
             "must be 32 lowercase hexadecimal characters",
         ),
         "compute_driver" => (r"^(docker|podman)$", "must be docker or podman"),
+        TELEMETRY_ATTRIBUTE => (r"^(true|false)$", "must be true or false"),
         "engine" => {
             return crate::config::validate_engine_endpoint(value)
-                .map_err(|_| "must be a local Unix engine socket");
+                .map_err(|_| "must be a local engine's Unix socket or named pipe");
         }
         CONFIG_ATTRIBUTE => {
             return match serde_json::from_str::<super::gateway_config::GatewayConfig>(value) {
@@ -216,6 +258,11 @@ pub fn check_gateway_attribute(attribute: &str, value: &str) -> Result<(), &'sta
                 }
                 _ => Err("must be a JSON object in the OpenShell chart's gatewayConfig format"),
             };
+        }
+        APF_ATTRIBUTE => {
+            return serde_json::from_str::<crate::config::ManagedApf>(value)
+                .map(|_| ())
+                .map_err(|_| "must be a JSON object of APF connection settings");
         }
         _ => return Ok(()),
     };
@@ -258,9 +305,14 @@ impl Spec {
     /// The storage specification of this gateway.
     pub fn storage(&self) -> Self {
         let mut storage = self.clone();
+        // Storage holds no gateway process, so its identity doesn't change
+        // with the gateway's telemetry.
+        storage.telemetry = None;
         if self.compute_driver == ComputeDriver::Docker {
             storage.layout = 1;
-            storage.gateway.endpoint = DOCKER_STORAGE_ENDPOINT.into();
+            if let Some(local) = storage.gateway.target.local_mut() {
+                local.port = DOCKER_STORAGE_PORT;
+            }
         } else {
             storage.layout = 0;
         }
@@ -273,6 +325,7 @@ impl Spec {
     pub fn gateway_row(&self, kind: &str) -> Result<crate::backend::Row, Error> {
         self.validate()?;
         let docker_storage = kind == GATEWAY_STORAGE_KIND && self.layout == 1;
+        let endpoint = self.endpoint();
         let mut row: crate::backend::Row = GATEWAY_ATTRIBUTES
             .into_iter()
             .zip([
@@ -280,10 +333,10 @@ impl Spec {
                 &self.owner,
                 &self.generation,
                 self.compute_driver.as_str(),
-                &self.gateway.engine,
-                &self.gateway.endpoint,
+                self.gateway.engine(),
+                &endpoint,
                 &self.image,
-                &self.gateway.network_cidr,
+                self.gateway.network_cidr(),
             ])
             .filter(|(attribute, _)| !(docker_storage && *attribute == "endpoint"))
             .map(|(attribute, value)| (attribute.to_owned(), value.to_owned()))
@@ -301,6 +354,16 @@ impl Spec {
                     .map_err(|_| Error::State("cannot encode gateway config"))?,
             );
         }
+        if let Some(telemetry) = self.telemetry.filter(|_| kind == GATEWAY_KIND) {
+            row.insert(TELEMETRY_ATTRIBUTE.into(), telemetry.to_string());
+        }
+        if let Some(apf) = self.managed_apf().filter(|_| kind == GATEWAY_KIND) {
+            row.insert(
+                APF_ATTRIBUTE.into(),
+                serde_json::to_string(apf)
+                    .map_err(|_| Error::State("cannot encode APF registration"))?,
+            );
+        }
         Ok(row)
     }
     /// Gateway or storage specification named by resource attributes.
@@ -315,11 +378,18 @@ impl Spec {
                 .cloned()
                 .ok_or(crate::ObservationError::Incomplete)
         };
-        for attribute in GATEWAY_ATTRIBUTES.into_iter().chain([CONFIG_ATTRIBUTE]) {
-            if let Some(value) = row
-                .get(attribute)
-                .filter(|value| !value.is_empty() || attribute != CONFIG_ATTRIBUTE)
-            {
+        for attribute in GATEWAY_ATTRIBUTES.into_iter().chain([
+            CONFIG_ATTRIBUTE,
+            APF_ATTRIBUTE,
+            TELEMETRY_ATTRIBUTE,
+        ]) {
+            if let Some(value) = row.get(attribute).filter(|value| {
+                !value.is_empty()
+                    || !matches!(
+                        attribute,
+                        CONFIG_ATTRIBUTE | APF_ATTRIBUTE | TELEMETRY_ATTRIBUTE
+                    )
+            }) {
                 check_gateway_attribute(attribute, value)
                     .map_err(|_| Error::Conflict("invalid managed gateway attribute"))?;
             }
@@ -328,18 +398,39 @@ impl Spec {
             "podman" => ComputeDriver::Podman,
             _ => ComputeDriver::Docker,
         };
-        let (layout, endpoint) = match (kind, compute_driver) {
-            (GATEWAY_KIND, _) => (2, get("endpoint")?),
+        // The authored port, as the loopback origin the resource records.
+        let port = |endpoint: String| {
+            endpoint
+                .strip_prefix("http://127.0.0.1:")
+                .and_then(|text| {
+                    text.parse::<u16>()
+                        .ok()
+                        .filter(|port| port.to_string() == text)
+                })
+                .ok_or(Error::Conflict("invalid managed gateway attribute"))
+        };
+        let (layout, port) = match (kind, compute_driver) {
+            (GATEWAY_KIND, _) => (2, port(get("endpoint")?)?),
             (GATEWAY_STORAGE_KIND, ComputeDriver::Docker) => {
                 if row.get("endpoint").is_some_and(|value| !value.is_empty()) {
                     return Err(Error::Conflict(
                         "Docker gateway storage does not take an endpoint",
                     ));
                 }
-                (1, DOCKER_STORAGE_ENDPOINT.into())
+                (1, DOCKER_STORAGE_PORT)
             }
-            (GATEWAY_STORAGE_KIND, _) => (0, get("endpoint")?),
+            (GATEWAY_STORAGE_KIND, _) => (0, port(get("endpoint")?)?),
             _ => return Err(crate::ObservationError::BindingMismatch.into()),
+        };
+        let local = crate::config::LocalTarget {
+            engine: get("engine")?,
+            port,
+            network_cidr: get("network_cidr")?,
+            image_pull_policy: None,
+            // Docker Desktop changes only where managed model services
+            // publish; the gateway publishes on loopback on every engine, so
+            // its specification never depends on it.
+            docker_desktop: false,
         };
         let spec = Self {
             layout,
@@ -349,14 +440,10 @@ impl Spec {
             owner: get("owner")?,
             generation: get("generation")?,
             gateway: ManagedGateway {
-                runtime: crate::config::Runtime {
-                    provider: compute_driver,
+                target: match compute_driver {
+                    ComputeDriver::Podman => crate::config::ManagedTarget::Podman(local),
+                    _ => crate::config::ManagedTarget::Docker(local),
                 },
-                endpoint,
-                engine: get("engine")?,
-                image_pull_policy: None,
-                network_cidr: get("network_cidr")?,
-                kubernetes: None,
                 config: match row.get(CONFIG_ATTRIBUTE).filter(|value| !value.is_empty()) {
                     Some(value) => Some(
                         serde_json::from_str(value)
@@ -364,9 +451,24 @@ impl Spec {
                     ),
                     None => None,
                 },
+                policy_authority: row
+                    .get(APF_ATTRIBUTE)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| {
+                        serde_json::from_str(value)
+                            .map(|apf| crate::config::PolicyAuthority {
+                                apf: crate::config::ApfPolicyAuthority::Managed(apf),
+                            })
+                            .map_err(|_| Error::Conflict("invalid managed gateway attribute"))
+                    })
+                    .transpose()?,
             },
             image: get("image")?,
             process: None,
+            telemetry: row
+                .get(TELEMETRY_ATTRIBUTE)
+                .filter(|_| kind == GATEWAY_KIND)
+                .and_then(|value| value.parse().ok()),
         };
         spec.validate()?;
         Ok(spec)
@@ -418,7 +520,7 @@ impl Spec {
                 "managed resource lacks ownership or generation",
             ));
         }
-        if self.gateway.kubernetes.is_some()
+        if self.gateway.local().is_none()
             || !matches!(
                 self.compute_driver,
                 ComputeDriver::Docker | ComputeDriver::Podman
@@ -427,12 +529,14 @@ impl Spec {
         {
             return Err(Error::Conflict("unsupported managed compute driver"));
         }
+        // The image pull policy is a mutable provider attribute, not part of
+        // the gateway's identity; documents check it against their target.
         if self
             .process
             .as_ref()
             .is_none_or(|process| !process.create_network)
         {
-            self.gateway.validate_managed()?;
+            self.gateway.runtime_settings().validate_managed()?;
         }
         if self.kind == GATEWAY_KIND && self.process.is_none() && matches!(self.layout, 0..=2) {
             // The gateway runs the SDK's pinned image; nothing authors it.
@@ -460,7 +564,6 @@ impl Spec {
                 .bytes()
                 .all(|byte| byte.is_ascii_lowercase() || byte == b'_')
                 && crate::config::validate_engine_endpoint(&process.engine).is_ok()
-                && (process.engine.starts_with("unix://") || process.engine.starts_with("ssh://"))
                 && process.image.contains("@sha256:")
                 && process.valid_launch()
                 && process.entrypoint.iter().all(|value| valid_token(value))
@@ -507,12 +610,16 @@ impl Spec {
     pub fn engine(&self) -> &str {
         self.process
             .as_ref()
-            .map_or(&self.gateway.engine, |process| &process.engine)
+            .map_or(self.gateway.engine(), |process| &process.engine)
     }
     pub fn network_cidr(&self) -> &str {
         self.process
             .as_ref()
-            .map_or(&self.gateway.network_cidr, |process| &process.network_cidr)
+            .map_or(self.gateway.network_cidr(), |process| &process.network_cidr)
+    }
+    /// The gateway's loopback origin, `http://127.0.0.1:PORT`.
+    pub fn endpoint(&self) -> String {
+        self.gateway.endpoint().unwrap_or_default()
     }
     /// Resolve the bridge for service placement or the gateway network.
     ///
@@ -566,7 +673,7 @@ impl Spec {
                 .map_err(|_| Error::State("cannot serialize process identity"))?
         } else {
             let mut identity = self.clone();
-            identity.gateway.image_pull_policy = None;
+            identity.gateway = identity.gateway.runtime_settings();
             identity.json()?
         };
 
@@ -596,17 +703,26 @@ impl Spec {
     ///
     /// # Errors
     /// Returns an error for invalid specifications, unsupported runtime layouts,
-    /// missing endpoint or service data, or launch configuration serialization.
+    /// a gateway without a local engine, missing service data, or launch
+    /// configuration serialization.
     pub fn container(&self, data_path: &str) -> Result<ContainerCreateBody, Error> {
         self.validate_runtime()?;
         let mut host = json!({"CapDrop":["ALL"],"SecurityOpt":["no-new-privileges"],"RestartPolicy":{"Name":"no","MaximumRetryCount":0},"LogConfig":{"Type":"json-file","Config":{"max-size":"32m","max-file":"3"}},"Memory":0,"MemorySwap":0,"ShmSize":0});
         let mut config = json!({"Image":self.image(),"User":"","Labels":self.labels()?});
         if self.kind == GATEWAY_KIND {
-            let url = url::Url::parse(&self.gateway.endpoint)
-                .map_err(|_| Error::Conflict("invalid gateway endpoint"))?;
-            let port = url.port().ok_or(Error::Conflict("missing gateway port"))?;
+            let port = self
+                .gateway
+                .local()
+                .ok_or(Error::Conflict("managed gateway requires a local engine"))?
+                .port;
             config["User"] = json!("0:0");
-            let launch = gateway_launch(self.compute_driver, &self.name, port, data_path);
+            let launch = gateway_launch(
+                self.compute_driver,
+                &self.name,
+                port,
+                data_path,
+                self.telemetry,
+            );
             config["Env"] = json!(launch.env);
             config["Entrypoint"] = json!(launch.entrypoint);
             config["Cmd"] = json!(launch.command);
@@ -626,7 +742,7 @@ impl Spec {
                 host["NetworkMode"] = json!(self.network());
                 host["PortBindings"] = json!({format!("{port}/tcp"):[
                     {
-                        "HostIp":url.host_str().ok_or(Error::Conflict("missing gateway host"))?,
+                        "HostIp":"127.0.0.1",
                         "HostPort":port.to_string()
                     }
                 ]});
@@ -635,7 +751,7 @@ impl Spec {
                     self.network():{"IPAMConfig":{"IPv4Address":self.gateway_address()?}}
                 }});
             }
-            host["Mounts"] = json!([{"Type":"volume","Source":self.volume(),"Target":data_path},{"Type":"bind","Source":self.gateway.engine.strip_prefix("unix://").ok_or(Error::Conflict("managed gateway requires a Unix socket"))?,"Target":"/var/run/docker.sock"}]);
+            host["Mounts"] = json!([{"Type":"volume","Source":self.volume(),"Target":data_path},{"Type":"bind","Source":crate::config::engine_socket(self.gateway.engine()).ok_or(Error::Conflict("managed gateway requires a local engine"))?,"Target":"/var/run/docker.sock"}]);
         } else {
             let process = self.process.as_ref().ok_or(Error::Conflict(
                 "runtime specification has no managed service process",
@@ -679,11 +795,23 @@ impl Spec {
             host["Memory"] = json!(process.memory_bytes);
             host["MemorySwap"] = json!(process.memory_bytes);
             if let Some(limit) = process.cpu_limit_millis {
-                host["CpuPeriod"] = json!(CPU_PERIOD_MICROS);
-                host["CpuQuota"] = json!(cpu_quota_micros(limit));
+                host["NanoCpus"] = json!(u64::from(limit) * 1_000_000);
             }
-            if process.gpu {
-                host["DeviceRequests"] = json!([{"Driver":"","Count":-1,"Capabilities":[["gpu"]]}]);
+            match &process.gpus {
+                Gpus::None => {}
+                Gpus::All => {
+                    host["DeviceRequests"] =
+                        json!([{"Driver":"","Count":-1,"Capabilities":[["gpu"]]}]);
+                }
+                // The Docker provider's `gpus = "device=ID[,ID...]"` leaves the
+                // driver empty and keeps the IDs in order, as `docker run --gpus` does.
+                Gpus::Devices(devices) => {
+                    host["DeviceRequests"] = json!([{
+                        "Driver": "",
+                        "DeviceIDs": devices,
+                        "Capabilities": [["gpu"]],
+                    }]);
+                }
             }
             if process.image_owned.is_none() {
                 host["Ulimits"] = json!(
@@ -716,19 +844,46 @@ impl Spec {
             self.compute_driver,
             &self.name,
             &network,
-            &self.gateway.endpoint,
+            &self.endpoint(),
             data_path,
             self.gateway.config.as_ref(),
+            None,
         )
     }
 }
+
+impl Spec {
+    /// APF's connection settings, when NemoClaw registers APF with this gateway.
+    pub fn managed_apf(&self) -> Option<&crate::config::ManagedApf> {
+        self.gateway.policy_authority.as_ref()?.managed()
+    }
+}
+
+/// APF's registration in a managed Docker gateway's configuration file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApfRegistration {
+    /// APF's gRPC origin.
+    pub endpoint: String,
+    /// Path of APF's CA certificate inside the gateway, when one verifies APF.
+    pub ca: Option<String>,
+}
+
+/// The instance name under which NemoClaw registers APF.
+pub const APF_INTERCEPTOR: &str = "apf-policy-adapter";
+/// Where a managed gateway's storage holds APF's CA certificate.
+pub const APF_CA_FILE: &str = "apf/ca.pem";
 
 /// A Docker gateway's configuration file from its name, the data path its
 /// storage returns, and the authored tables as JSON, empty when none.
 ///
 /// # Errors
 /// Returns a conflict naming the invalid setting.
-pub fn docker_gateway_config(name: &str, data_path: &str, config: &str) -> Result<String, Error> {
+pub fn docker_gateway_config(
+    name: &str,
+    data_path: &str,
+    config: &str,
+    apf: Option<&ApfRegistration>,
+) -> Result<String, Error> {
     let config = if config.is_empty() {
         None
     } else {
@@ -746,6 +901,7 @@ pub fn docker_gateway_config(name: &str, data_path: &str, config: &str) -> Resul
         "",
         data_path,
         config.as_ref(),
+        apf,
     )
 }
 
@@ -758,6 +914,7 @@ fn gateway_file(
     endpoint: &str,
     data_path: &str,
     config: Option<&super::gateway_config::GatewayConfig>,
+    apf: Option<&ApfRegistration>,
 ) -> Result<String, Error> {
     use toml::{Table, Value};
     fn table<const N: usize>(entries: [(&str, Value); N]) -> Value {
@@ -784,7 +941,7 @@ fn gateway_file(
         driver.insert("sandbox_runtime_image".into(), text(SANDBOX_RUNTIME_IMAGE));
         driver.insert("supervisor_image".into(), text(SUPERVISOR_IMAGE));
     }
-    let gateway = table([
+    let mut gateway = table([
         ("compute_driver", text(compute_driver.as_str())),
         ("disable_tls", Value::Boolean(true)),
         (
@@ -807,6 +964,29 @@ fn gateway_file(
             table([("allow_unauthenticated_users", Value::Boolean(true))]),
         ),
     ]);
+    // APF admits every sandbox and serves every provider profile. Validation
+    // keeps the authored tables from registering either.
+    if let (Some(apf), Value::Table(gateway)) = (apf, &mut gateway) {
+        let mut interceptor = Table::new();
+        interceptor.insert("name".into(), text(APF_INTERCEPTOR));
+        interceptor.insert("grpc_endpoint".into(), text(&apf.endpoint));
+        if let Some(ca) = &apf.ca {
+            interceptor.insert("tls_ca_cert_path".into(), text(ca));
+        }
+        interceptor.insert("order".into(), Value::Integer(0));
+        interceptor.insert("failure_policy".into(), text("fail_closed"));
+        gateway.insert(
+            "interceptors".into(),
+            Value::Array(vec![Value::Table(interceptor)]),
+        );
+        gateway.insert(
+            "provider_profile_sources".into(),
+            Value::Array(vec![table([
+                ("type", text("interceptor")),
+                ("name", text(APF_INTERCEPTOR)),
+            ])]),
+        );
+    }
     let mut drivers = Table::new();
     drivers.insert(compute_driver.as_str().into(), driver);
     let mut root = Table::new();

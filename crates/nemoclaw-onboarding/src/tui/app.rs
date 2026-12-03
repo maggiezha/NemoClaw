@@ -2,13 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::labels::display_value;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use nemoclaw_authoring::{
     Capabilities, Diagnostics, JourneyQuestion, JourneyResolution, JourneyState,
 };
 use nemoclaw_sdk::discovery::DiscoveryObservations;
 use nemoclaw_sdk::{config::Document, discovery::DiscoveryRequest};
 use serde_json::Value;
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    path::PathBuf,
+};
 
 pub(crate) struct JourneyWizard {
     pub(super) capabilities: Capabilities,
@@ -31,6 +35,8 @@ pub(crate) struct JourneyWizard {
     /// The engines this machine's environment names, read before the first question.
     pub(super) local_engine_candidates: Vec<DiscoveryRequest>,
     pub(super) input: String,
+    /// The image selected by discovery, shown on the following question.
+    pub(super) automatic_image: Option<String>,
     pub(super) error: Option<String>,
     pub(super) started: bool,
     pub(super) accepted: bool,
@@ -38,6 +44,10 @@ pub(crate) struct JourneyWizard {
     /// The furthest the review can scroll, as of its last render: the view
     /// alone knows how its wrapped text fits.
     pub(super) review_scroll_limit: Cell<u16>,
+    /// Where saving writes, named on the review.
+    pub(super) output: Option<PathBuf>,
+    /// Whether the review shows the saved YAML under its summary.
+    pub(super) show_configuration: bool,
 }
 
 impl JourneyWizard {
@@ -56,12 +66,21 @@ impl JourneyWizard {
             configurations: Cell::new(0),
             local_engine_candidates: Vec::new(),
             input: String::new(),
+            automatic_image: None,
             error: None,
             started: false,
             accepted: false,
             review_scroll: 0,
             review_scroll_limit: Cell::new(0),
+            output: None,
+            show_configuration: false,
         }
+    }
+
+    /// Name `output` on the review as the file saving writes.
+    pub(crate) fn with_output(mut self, output: PathBuf) -> Self {
+        self.output = Some(output);
+        self
     }
 
     /// Read `candidates` as this machine's engines.
@@ -133,7 +152,36 @@ impl JourneyWizard {
         *self.configuration.borrow_mut() = Some(Some(Err(reason.into())));
     }
 
+    /// Answer an image question the engine's images settle, then forget what
+    /// the old state resolved to.
     fn changed(&mut self) {
+        // An image chosen for the user that the review's read rejects is asked
+        // for again, with why.
+        self.state.withdraw_rejected_images(&self.observations);
+        let before = self.state.clone();
+        if self
+            .state
+            .answer_single_agent_images(&self.capabilities, &self.observations)
+        {
+            // The chosen image is a default the user didn't confirm: going
+            // back from the next question asks for it.
+            self.history.push(before);
+            self.automatic_image = self
+                .state
+                .values()
+                .pointer("/spec/sandboxes")
+                .and_then(Value::as_object)
+                .and_then(|sandboxes| {
+                    sandboxes
+                        .values()
+                        .find_map(|sandbox| sandbox.pointer("/image/ref").and_then(Value::as_str))
+                })
+                .map(str::to_owned);
+        }
+        self.invalidate();
+    }
+
+    fn invalidate(&mut self) {
         *self.resolution.get_mut() = None;
         *self.configuration.get_mut() = None;
         // A changed review starts at its target verdict again.
@@ -184,9 +232,15 @@ impl JourneyWizard {
             .expect("submit requires an active question");
         let previous = self.state.clone();
         let answered = self.state.answer(&self.capabilities, question.id(), answer);
-        self.changed();
+        if answered.is_err() {
+            // A rejected answer leaves the state as it was; choosing the
+            // image here would replace the question the user is answering.
+            self.invalidate();
+        }
         answered?;
+        self.automatic_image = None;
         self.history.push(previous);
+        self.changed();
         self.selected = 0;
         self.selection_changed = false;
         self.custom_answer = false;
@@ -221,9 +275,12 @@ impl JourneyWizard {
     }
 
     pub(super) fn back(&mut self) {
+        self.automatic_image = None;
         if let Some(previous) = self.history.pop() {
             self.state = previous;
-            self.changed();
+            // Answering the image again would skip the question going back
+            // just reached.
+            self.invalidate();
             self.selected = 0;
             self.selection_changed = false;
             self.custom_answer = false;
@@ -231,6 +288,13 @@ impl JourneyWizard {
             self.error = None;
         } else {
             self.started = false;
+        }
+    }
+
+    /// Show or hide the saved YAML on the review.
+    pub(super) fn toggle_configuration(&mut self) {
+        if self.reviewing() {
+            self.show_configuration = !self.show_configuration;
         }
     }
 
@@ -272,10 +336,17 @@ impl JourneyWizard {
         }
     }
 
-    pub(super) fn suggested_input(&self, question: &JourneyQuestion) -> String {
+    /// The suggestion a text question shows while its answer is empty, and
+    /// accepts on Enter. The text a model menu opens for another identifier
+    /// has none: Enter there needs a typed identifier.
+    pub(super) fn placeholder(&self, question: &JourneyQuestion) -> Option<String> {
+        if !question.choices().is_empty() {
+            return None;
+        }
         question
             .suggestion()
-            .map_or_else(String::new, display_value)
+            .map(display_value)
+            .filter(|suggested| !suggested.is_empty())
     }
 
     pub(super) fn answer_from_input(
@@ -293,7 +364,7 @@ impl JourneyWizard {
             return Ok(question.choices().get(self.choice_index(question)).cloned());
         }
         let raw = if self.input.is_empty() {
-            self.suggested_input(question)
+            self.placeholder(question).unwrap_or_default()
         } else {
             self.input.clone()
         };
@@ -350,6 +421,55 @@ impl JourneyWizard {
             .and_then(|value| self.submit(value).map_err(|error| error.to_string()));
         if let Err(error) = result {
             self.error = Some(error);
+        }
+    }
+
+    /// Apply a key that only changes the questionnaire: answering, moving,
+    /// omitting, and editing the text answer. The terminal loop handles the
+    /// keys that exit or read the target before passing the rest here.
+    pub(super) fn press(&mut self, key: KeyEvent) {
+        let control = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('o') if control => self.omit(),
+            KeyCode::Char('a') if control => self.input.clear(),
+            KeyCode::Tab if self.reviewing() => self.toggle_configuration(),
+            KeyCode::Tab => self.edit_suggestion(),
+            KeyCode::Enter => self.advance(),
+            KeyCode::Left => self.back(),
+            KeyCode::Up => self.previous(),
+            KeyCode::Down => self.next(),
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(character)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.input.push(character);
+            }
+            _ => {}
+        }
+    }
+
+    /// Copy the placeholder into the empty answer, so it can be edited.
+    fn edit_suggestion(&mut self) {
+        if self.input.is_empty()
+            && let Ok(Some(question)) = self.question()
+            && let Some(suggested) = self.placeholder(&question)
+        {
+            self.input = suggested;
+        }
+    }
+
+    /// Leave the current question's value out, unless it is required.
+    fn omit(&mut self) {
+        if let Ok(Some(question)) = self.question() {
+            if question.required() {
+                self.error = Some("This question is required.".into());
+            } else if let Err(error) = self.submit(None) {
+                self.error = Some(error.to_string());
+            }
         }
     }
 

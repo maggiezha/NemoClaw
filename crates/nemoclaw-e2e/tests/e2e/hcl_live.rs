@@ -8,7 +8,10 @@
 //! a kind case's fixtures, from the bundle. A kind case's `tests/e2e/hcl/kind`
 //! module runs `issuer` once for its existing OIDC issuer, and
 //! `tests/e2e/hcl/admission` runs `admission` to refuse, then allow,
-//! StatefulSets in a kind case's namespace. The caller
+//! StatefulSets in a kind case's namespace. For `docker-dummy`, `case` also
+//! serves the external middleware and HTTP effect recorder that the case's
+//! gateway and sandbox reach, which write the requests they see to
+//! `middleware-effects.json` in the run's reports. The caller
 //! destroys the deployment, so cleanup also runs after a failed, cancelled, or
 //! timed-out job: `nemoclaw destroy --state-dir "$NEMOCLAW_HCL_RUN/deployment"`.
 //! After `tofu test`, `case` reports how long each run block took, on stderr
@@ -24,12 +27,18 @@ use nemoclaw_test_fixtures::Bundle;
 use openshell_provider::OpenShell;
 use serde_json::{Value, json};
 use std::{
-    env::var, fs, io::Write as _, path::PathBuf, process::Command, sync::Arc, time::Duration,
+    env::var,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::Arc,
+    time::Duration,
 };
 
-#[test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live: needs NEMOCLAW_TEST_BUNDLE, NEMOCLAW_HCL_CASE, NEMOCLAW_HCL_RUN, Docker, and the case's images and credentials"]
-fn case() {
+async fn case() {
     let bundle = Bundle::from_env();
     let case = var("NEMOCLAW_HCL_CASE").unwrap();
     let run = PathBuf::from(var("NEMOCLAW_HCL_RUN").unwrap());
@@ -38,7 +47,113 @@ fn case() {
     for directory in [&reports, &work] {
         fs::create_dir_all(directory).unwrap();
     }
-    let config = var("NEMOCLAW_HCL_DOCUMENT").unwrap_or_else(|_| format!("cases/{case}.yaml"));
+    // A registered case's document and scenario come from the case registry;
+    // NEMOCLAW_HCL_TEST_DIRECTORY names a scenario outside it, such as a
+    // manual case's, with NEMOCLAW_HCL_SCENARIO when its name differs.
+    let registered = nemoclaw_build::hcl_cases::files(Path::new("../.."), &case).unwrap();
+    let config =
+        var("NEMOCLAW_HCL_DOCUMENT").unwrap_or_else(|_| format!("../../{}", registered[0]));
+    let (directory, scenario) = match var("NEMOCLAW_HCL_TEST_DIRECTORY") {
+        Ok(directory) => (
+            directory,
+            var("NEMOCLAW_HCL_SCENARIO").unwrap_or_else(|_| case.clone()),
+        ),
+        Err(_) => {
+            let scenario = registered[1]
+                .strip_prefix("crates/nemoclaw-e2e/tests/e2e/hcl/")
+                .and_then(|path| path.strip_suffix(".tftest.hcl"))
+                .and_then(|path| path.split_once('/'))
+                .expect("a registered scenario under tests/e2e/hcl");
+            (scenario.0.to_owned(), scenario.1.to_owned())
+        }
+    };
+    let persistent = var("NEMOCLAW_HCL_PERSISTENT").as_deref() == Ok("true");
+    if persistent {
+        assert!(!run.join("deployment").exists(), "use a fresh run");
+        assert_eq!(
+            fs::canonicalize(&config).unwrap().parent().unwrap(),
+            fs::canonicalize(&run).unwrap(),
+            "bind a private copy inside this run"
+        );
+        for label in ["nemoclaw.nvidia.com/uid", "openshell.ai/sandbox-namespace"] {
+            assert!(
+                docker_list(
+                    &["container", "ls", "--quiet", "--filter"],
+                    &format!("label={label}")
+                )
+                .is_empty(),
+                "another deployment is still running"
+            );
+        }
+        let mut document: Value =
+            serde_saphyr::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        let ids = docker(&["network", "ls", "--quiet"]);
+        let mut occupied = Vec::new();
+        for id in ids.lines() {
+            occupied.extend(
+                docker(&[
+                    "network",
+                    "inspect",
+                    "--format",
+                    "{{range .IPAM.Config}}{{.Subnet}} {{end}}",
+                    id,
+                ])
+                .split_whitespace()
+                .map(str::to_owned),
+            );
+        }
+        let target = document["spec"]["gateway"]["target"]
+            .as_object_mut()
+            .and_then(|target| target.values_mut().next())
+            .expect("a local case names its gateway target");
+        target["networkCIDR"] = nemoclaw_build::ci::live::free_subnet(&occupied, &[])
+            .unwrap()
+            .into();
+        fs::write(&config, serde_json::to_vec_pretty(&document).unwrap()).unwrap();
+        fs::write(reports.join("identity.json"), json!({"candidate":var("GITHUB_SHA").unwrap(),"uid":document["metadata"]["uid"],"case":case}).to_string()).unwrap();
+    }
+    let document: Value = serde_saphyr::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+    let mut model_cache = if persistent && nemoclaw_build::ci::model_cache::supports(&document) {
+        Some(
+            nemoclaw_build::ci::model_cache::Session::start(
+                nemoclaw_build::ci::model_cache::Installed,
+                &document,
+                &reports,
+            )
+            .expect("host model cache preparation failed; preserve this run for recovery"),
+        )
+    } else {
+        if persistent {
+            nemoclaw_build::ci::model_cache::record_unused(
+                document["metadata"]["uid"].as_str().unwrap(),
+                &reports,
+            )
+            .expect("cannot record that this run did not use the host model cache");
+        }
+        None
+    };
+    // The dummy case's middleware and effect recorder listen on the ports its
+    // document names until the case ends, including after a failed run block.
+    let _middleware = if case == "docker-dummy" {
+        let document: Value =
+            serde_saphyr::from_str(&fs::read_to_string(&config).unwrap()).unwrap();
+        let grpc = &document["spec"]["gateway"]["config"]["openshell.supervisor.middleware"][0]["grpc_endpoint"];
+        let recorder = &document["spec"]["sandboxes"]["assistant"]["network"]["policy"]["explicit"]
+            ["network_policies"]["fixture"]["endpoints"][0]["port"];
+        Some(
+            nemoclaw_test_fixtures::middleware::Fixture::start(
+                url::Url::parse(grpc.as_str().unwrap())
+                    .unwrap()
+                    .port()
+                    .unwrap(),
+                recorder.as_u64().unwrap().try_into().unwrap(),
+                reports.join("middleware-effects.json"),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let context = json!({
         "config": fs::canonicalize(config).unwrap(),
         "state_dir": run.join("deployment"),
@@ -50,6 +165,14 @@ fn case() {
         "evidence_dir": reports,
         "versions": fs::canonicalize("../../versions.json").unwrap(),
     });
+    let modules = fs::canonicalize("tests/e2e/hcl").unwrap();
+    assert!(
+        modules
+            .join(&directory)
+            .join(format!("{scenario}.tftest.hcl"))
+            .is_file(),
+        "missing HCL case"
+    );
     let providers = run.join("providers.tfrc");
     fs::write(
         &providers,
@@ -72,22 +195,195 @@ fn case() {
             .env("TF_VAR_context", context.to_string());
         tofu
     };
-    let modules = fs::canonicalize("tests/e2e/hcl").unwrap();
     let initialized = tofu()
         .args(["init", "-input=false", "-no-color"])
+        .arg(format!("-test-directory={directory}"))
         .arg(format!("-from-module={}", modules.display()))
         .status();
     assert!(initialized.unwrap().success(), "tofu init failed");
     // The test's core log times its runs.
     let log = CoreLog::create(work.join("tofu-test.log"));
-    let filter = format!("-filter=tests/{case}.tftest.hcl");
+    let filter = format!("-filter={directory}/{scenario}.tftest.hcl");
     let tested = tofu()
-        .args(["test", "-no-color", &filter])
+        .args([
+            "test",
+            "-no-color",
+            &format!("-test-directory={directory}"),
+            &filter,
+        ])
         .env("TF_LOG_CORE", "debug")
         .env("TF_LOG_PATH", &log.0)
-        .status();
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            // Echo the report as it arrives, and keep it to read each run
+            // block's result.
+            let mut report = String::new();
+            for line in
+                std::io::BufRead::lines(std::io::BufReader::new(child.stdout.take().unwrap()))
+            {
+                let line = line?;
+                println!("{line}");
+                report.push_str(&line);
+                report.push('\n');
+            }
+            Ok((child.wait()?, report))
+        });
     report_timings(&case, &log.run_durations());
+    if let Ok((_, report)) = &tested {
+        write_results(&case, report, &reports);
+    }
+    let tested = tested.map(|(status, _)| status);
+    let succeeded = tested.as_ref().is_ok_and(|status| status.success());
+    if let Some(cache) = &mut model_cache {
+        let finished = cache.finish(succeeded);
+        // A failed scenario can stop before its destroy run, so the deployment
+        // may still hold the mount and its release fail too. The always-run
+        // Destroy and cache recovery steps release it; report the scenario.
+        if succeeded {
+            finished.expect("host model cache cleanup failed; preserve this run for recovery");
+        }
+    }
     assert!(tested.unwrap().success(), "tofu test failed");
+    // tofu test exits successfully even when it cannot destroy the state its
+    // run blocks created; it then writes that state here
+    // (https://github.com/opentofu/opentofu/issues/4879). Remove this check
+    // once the bundled OpenTofu fails such a run.
+    assert!(
+        !root.join("errored_test.tfstate").exists(),
+        "tofu test could not clean up its run blocks' state; see errored_test.tfstate in {}",
+        root.display()
+    );
+}
+
+/// For a case that a row of `examples/scenarios.md` names, writes the QA
+/// team's run records to `results.json` in `reports`: each deployment's run ID
+/// for each QA test, the tested commit, the result, and the workflow run, or
+/// locally the reports directory, as the report.
+fn write_results(case: &str, report: &str, reports: &Path) {
+    let root = Path::new("../..");
+    let Some(row) = nemoclaw_build::scenarios::read(root)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.case_id() == case)
+    else {
+        return;
+    };
+    let commit = var("GITHUB_SHA").unwrap_or_else(|_| {
+        Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+            .unwrap_or_default()
+    });
+    let link = match (
+        var("GITHUB_SERVER_URL"),
+        var("GITHUB_REPOSITORY"),
+        var("GITHUB_RUN_ID"),
+    ) {
+        (Ok(server), Ok(repository), Ok(run)) => format!(
+            "{server}/{repository}/actions/runs/{run}/attempts/{}",
+            var("GITHUB_RUN_ATTEMPT").unwrap_or_else(|_| "1".into())
+        ),
+        _ => reports.display().to_string(),
+    };
+    let outcomes = nemoclaw_build::scenarios::outcomes(report);
+    let results = nemoclaw_build::scenarios::results(&row.ids, &outcomes, &commit, &link);
+    fs::write(
+        reports.join("results.json"),
+        serde_json::to_vec_pretty(&results).unwrap(),
+    )
+    .unwrap();
+}
+
+#[test]
+#[ignore = "live: recover this run's cached model mount after SDK destroy"]
+fn model_cache_cleanup() {
+    let config = var("NEMOCLAW_HCL_DOCUMENT").unwrap();
+    let document: Value = serde_saphyr::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    if !nemoclaw_build::ci::model_cache::supports_cleanup(&document) {
+        return;
+    }
+    let uid = document["metadata"]["uid"].as_str().unwrap();
+    let run = PathBuf::from(var("NEMOCLAW_HCL_RUN").unwrap());
+    fs::create_dir_all(run.join("reports")).unwrap();
+    let result = nemoclaw_build::ci::model_cache::cleanup(
+        nemoclaw_build::ci::model_cache::Installed,
+        uid,
+        &run.join("reports"),
+    );
+    fs::write(
+        run.join("reports/model-cache-cleanup.json"),
+        json!({"succeeded": result.is_ok()}).to_string(),
+    )
+    .unwrap();
+    result.expect("host model cache recovery failed; preserve this run");
+}
+
+#[test]
+#[ignore = "live: remove this completed hardware run's retained Docker objects"]
+fn retained_cleanup() {
+    assert_eq!(var("NEMOCLAW_HCL_PERSISTENT").as_deref(), Ok("true"));
+    let document =
+        Document::parse(fs::File::open(var("NEMOCLAW_HCL_DOCUMENT").unwrap()).unwrap()).unwrap();
+    nemoclaw_build::ci::live::remove_retained(|| Command::new("docker"), &document.metadata.uid)
+        .expect("retained Docker cleanup failed");
+}
+
+fn docker(args: &[&str]) -> String {
+    nemoclaw_build::ci::live::docker_lines(
+        Command::new("docker")
+            .args(["--host", "unix:///var/run/docker.sock"])
+            .args(args),
+    )
+    .expect("Docker observation failed")
+    .join("\n")
+}
+
+fn docker_list(args: &[&str], filter: &str) -> Vec<String> {
+    let args: Vec<_> = args.iter().copied().chain([filter]).collect();
+    docker(&args).lines().map(str::to_owned).collect()
+}
+
+#[test]
+#[ignore = "live: independently verifies owned Docker objects after SDK destroy"]
+fn docker_cleanup() {
+    let run = PathBuf::from(var("NEMOCLAW_HCL_RUN").unwrap());
+    let document =
+        Document::parse(fs::File::open(var("NEMOCLAW_HCL_DOCUMENT").unwrap()).unwrap()).unwrap();
+    let workspace = document.workspace();
+    let owner = format!("label=nemoclaw.nvidia.com/uid={}", document.metadata.uid);
+    let sandbox = format!("label=openshell.ai/sandbox-namespace={workspace}-gateway");
+    let containers = &["container", "ls", "--all", "--quiet", "--filter"];
+    let mut clean = docker_list(containers, &sandbox).is_empty();
+    for id in docker_list(containers, &owner) {
+        let rows: Vec<Value> =
+            serde_json::from_str(&docker(&["container", "inspect", &id])).unwrap();
+        clean &= rows.len() == 1
+            && rows[0]["Name"] == format!("/{workspace}-gateway-initialize")
+            && rows[0]["State"]["Status"] == "exited"
+            && rows[0]["State"]["ExitCode"] == 0;
+    }
+    let volumes = nemoclaw_e2e::state::docker_volumes(&run.join("deployment"));
+    for (kind, expected) in [
+        ("volume", volumes),
+        ("network", vec![format!("{workspace}-network")]),
+    ] {
+        clean &= docker_list(&[kind, "ls", "--format", "{{.Name}}", "--filter"], &owner)
+            .iter()
+            .all(|name| expected.contains(name));
+    }
+    fs::write(
+        run.join("reports/cleanup.json"),
+        json!({"succeeded":clean}).to_string(),
+    )
+    .unwrap();
+    assert!(
+        clean,
+        "owned Docker objects remain outside the retained state"
+    );
 }
 
 /// Invoke one target's agent. The published report records the outcome; the
@@ -106,10 +402,18 @@ async fn probe() {
     let runtime = runtime_id(&state, sandbox.name);
     let request: Value = serde_json::from_str(&input("REQUEST")).unwrap();
     // A managed Kubernetes gateway is reached through a port-forward that the
-    // connection holds, as the SDK's providers reach it.
+    // connection holds, as the SDK's providers reach it. A gateway published
+    // through expose is dialed at its endpoint instead, as another client
+    // would dial it, with the same client certificate and token.
+    let published = document
+        .spec
+        .gateway
+        .as_kubernetes()
+        .and_then(|cluster| Some(cluster.expose.as_ref()?.endpoint.clone()));
     let (_forward, client) = match kubernetes_operations(&document, &state).await {
         Some(operations) => {
-            let (forward, client) = kubernetes_gateway(&operations, &recorded).await;
+            let (forward, client) =
+                kubernetes_gateway(&operations, &recorded, published.as_deref()).await;
             (Some(forward), client)
         }
         None => {
@@ -137,9 +441,13 @@ async fn probe() {
 /// Request one service a sandbox exposes, as a person would with what apply
 /// reports: read the interface's token in the sandbox and forward its port
 /// with the pinned OpenShell CLI, then send one request, with the token as a
-/// Bearer credential when there is one. The published report holds the
-/// status; the token stays in memory and the body in the private work
-/// directory for `hcl/interface`.
+/// Bearer credential when there is one. A service without a token file can
+/// name the page global that holds its session token, which a browser reads
+/// from the page. With a prompt, the request is a browser chat instead: see
+/// `browser_chat`. The published report holds the status, how a chat's
+/// connection ended early, and where the token appears that it must not: in
+/// the deployment's state or apply's output. The token stays in memory and the
+/// body in the private work directory for `hcl/interface`.
 #[tokio::test]
 #[ignore = "run by tests/e2e/hcl/interface for one target"]
 async fn interface() {
@@ -158,6 +466,22 @@ async fn interface() {
             Some(String::from_utf8(output.stdout).unwrap().trim().to_owned())
         }
     };
+    // NemoClaw reports where an interface's token is and never reads it, so
+    // the token must be in neither the deployment's state nor apply's output.
+    let state = PathBuf::from(input("STATE"));
+    assert!(
+        state.join("terraform.tfstate").is_file(),
+        "the deployment has no state"
+    );
+    let mut exposed = Vec::new();
+    if let Some(token) = &token {
+        if holds(&state, token.as_bytes()) {
+            exposed.push("the deployment's state");
+        }
+        if input("REPORTED").contains(token.as_str()) {
+            exposed.push("apply's output");
+        }
+    }
     let local = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -187,29 +511,42 @@ async fn interface() {
         .timeout(Duration::from_secs(120))
         .build()
         .unwrap();
-    let url = format!("http://127.0.0.1:{local}{}", input("PATH"));
-    let body = input("BODY");
-    let (status, text) = loop {
-        let mut request = if body.is_empty() {
-            client.get(&url)
-        } else {
-            client
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .body(body.clone())
-        };
-        if let Some(token) = &token {
-            request = request.bearer_auth(token);
+    let base = format!("http://127.0.0.1:{local}");
+    let token = match input("PAGE_TOKEN").as_str() {
+        "" => token,
+        name => {
+            let (_, page) = through_forward(|| client.get(&base), deadline).await;
+            page_global(&page, name)
         }
-        match request.send().await {
-            Ok(response) => {
-                let status = response.status().as_u16();
-                break (status, response.text().await.unwrap_or_default());
-            }
-            Err(_) if Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            Err(error) => panic!("the request through the forward failed: {error}"),
+    };
+    let (status, text, closed) = match input("PROMPT").as_str() {
+        "" => {
+            let url = format!("{base}{}", input("PATH"));
+            let body = input("BODY");
+            let (status, text) = through_forward(
+                || {
+                    let request = if body.is_empty() {
+                        client.get(&url)
+                    } else {
+                        client
+                            .post(&url)
+                            .header("Content-Type", "application/json")
+                            .body(body.clone())
+                    };
+                    match &token {
+                        Some(token) => request.bearer_auth(token),
+                        None => request,
+                    }
+                },
+                deadline,
+            )
+            .await;
+            (status, text, None)
+        }
+        prompt => {
+            let path = input("PATH");
+            let token = token.as_deref().unwrap_or_default();
+            browser_chat(local, &path, token, prompt, &input("CONTAINS"), deadline).await
         }
     };
     let _ = forward.kill();
@@ -217,9 +554,152 @@ async fn interface() {
     fs::write(input("RESPONSE"), text).unwrap();
     fs::write(
         input("REPORT"),
-        json!({"sandbox": sandbox, "port": input("PORT"), "status": status}).to_string(),
+        json!({"sandbox": sandbox, "port": input("PORT"), "status": status,
+            "closed": closed, "exposed": exposed})
+        .to_string(),
     )
     .unwrap();
+}
+
+/// Chat in the terminal UI that a page serves over a WebSocket at `path`, as
+/// a browser does in Hermes's dashboard at `/api/pty`: connect with the
+/// page's session token and the page's origin, wait for the screen to draw and
+/// settle, type the prompt, then Enter on its own, which a terminal UI would
+/// otherwise read as part of a paste, and read the screen until it shows
+/// `reply`. Returns the upgrade's status, what the screen showed after the
+/// prompt, and how the connection ended if it ended first.
+async fn browser_chat(
+    local: u16,
+    path: &str,
+    token: &str,
+    prompt: &str,
+    reply: &str,
+    deadline: std::time::Instant,
+) -> (u16, String, Option<String>) {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use std::time::Instant;
+    use tokio_tungstenite::tungstenite::{Error, Message, client::IntoClientRequest as _};
+    let mut url = url::Url::parse(&format!("ws://127.0.0.1:{local}{path}")).unwrap();
+    url.query_pairs_mut().append_pair("token", token);
+    let origin = format!("http://127.0.0.1:{local}");
+    let (mut chat, status) = loop {
+        let mut request = url.as_str().into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("Origin", origin.parse().unwrap());
+        match tokio_tungstenite::connect_async(request).await {
+            Ok((chat, response)) => break (chat, response.status().as_u16()),
+            // Hermes closes a socket with 4401 for a bad credential and 4403
+            // for a host or origin it doesn't trust, before accepting it,
+            // which uvicorn sends as 403 to the upgrade.
+            Err(Error::Http(response)) => {
+                let status = response.status().as_u16();
+                let why = if status == 403 {
+                    "the dashboard refused the session token (4401) or the origin (4403); its log says which"
+                } else {
+                    "the dashboard refused the WebSocket"
+                };
+                return (status, String::new(), Some(format!("HTTP {status}: {why}")));
+            }
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(error) => panic!("the WebSocket through the forward failed: {error}"),
+        }
+    };
+    let mut screen = Vec::new();
+    let mut typed = None;
+    let started = Instant::now();
+    let (mut drawn, mut quiet_since) = (None::<Instant>, Instant::now());
+    let closed = loop {
+        if started.elapsed() > Duration::from_secs(90) {
+            break None;
+        }
+        let output = match tokio::time::timeout(Duration::from_millis(500), chat.next()).await {
+            Ok(Some(Ok(Message::Text(text)))) => text.as_bytes().to_vec(),
+            Ok(Some(Ok(Message::Binary(bytes)))) => bytes.to_vec(),
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                break Some(match frame {
+                    Some(frame) => {
+                        format!("closed with {}: {}", u16::from(frame.code), frame.reason)
+                    }
+                    None => "closed without a code".to_owned(),
+                });
+            }
+            Ok(Some(Err(error))) => break Some(format!("failed: {error}")),
+            Ok(None) => break Some("closed without a code".to_owned()),
+            Ok(Some(Ok(_))) | Err(_) => Vec::new(),
+        };
+        if !output.is_empty() {
+            screen.extend_from_slice(&output);
+            quiet_since = Instant::now();
+            drawn.get_or_insert(quiet_since);
+        }
+        match typed {
+            Some(at) if visible(&screen[at..]).contains(reply) => break None,
+            // Type once the terminal UI has drawn and gone quiet; its title
+            // can keep changing, so type 8 seconds after it drew regardless.
+            None if drawn.is_some_and(|drawn| {
+                quiet_since.elapsed() > Duration::from_secs(2)
+                    || drawn.elapsed() > Duration::from_secs(8)
+            }) =>
+            {
+                chat.send(Message::text(prompt)).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                chat.send(Message::text("\r")).await.unwrap();
+                typed = Some(screen.len());
+            }
+            _ => {}
+        }
+    };
+    let _ = chat.close(None).await;
+    (status, visible(&screen[typed.unwrap_or(0)..]), closed)
+}
+
+/// Whether a file under `directory`, without following links, holds `text`.
+fn holds(directory: &std::path::Path, text: &[u8]) -> bool {
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => holds(&entry.path(), text),
+            Ok(kind) if kind.is_file() => fs::read(entry.path())
+                .is_ok_and(|bytes| bytes.windows(text.len()).any(|window| window == text)),
+            _ => false,
+        })
+}
+
+/// The status and body of a request through a forward, retried until
+/// `deadline` while the forward's tunnel opens.
+async fn through_forward(
+    request: impl Fn() -> reqwest::RequestBuilder,
+    deadline: std::time::Instant,
+) -> (u16, String) {
+    loop {
+        match request().send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                return (status, response.text().await.unwrap_or_default());
+            }
+            Err(_) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(error) => panic!("the request through the forward failed: {error}"),
+        }
+    }
+}
+
+/// The string that a page's script assigns to `window.NAME`.
+fn page_global(page: &str, name: &str) -> Option<String> {
+    let global = format!("window.{name}");
+    let value = page[page.find(&global)? + global.len()..]
+        .trim_start()
+        .strip_prefix('=')?;
+    serde_json::Deserializer::from_str(value)
+        .into_iter()
+        .next()?
+        .ok()
 }
 
 /// The pinned OpenShell CLI, on the gateway and workspace that apply reports.
@@ -245,11 +725,12 @@ fn sandbox_exec(sandbox: &str, command: &[&str]) -> Command {
 
 /// Run one command in a sandbox with `openshell sandbox exec`, or on a managed
 /// Kubernetes gateway with the gateway's exec, through the port-forward that
-/// `probe` uses. The published report holds its exit status and whether its
-/// output contains the expected text and none of the forbidden text: standard
-/// output and error together from the CLI, standard output alone from the
-/// gateway's exec, which keeps no standard error. The output stays in the
-/// private work directory.
+/// `probe` uses. Without a sandbox, run the OpenShell CLI itself with the
+/// command as its arguments, on the gateway and workspace apply reports. The
+/// published report holds its exit status and whether its output contains the
+/// expected text and none of the forbidden text: standard output and error
+/// together from the CLI, standard output alone from the gateway's exec, which
+/// keeps no standard error. The output stays in the private work directory.
 #[tokio::test]
 #[ignore = "run by tests/e2e/hcl/command for one target"]
 async fn command() {
@@ -260,8 +741,9 @@ async fn command() {
     let document = Document::parse(fs::File::open(input("CONFIG")).unwrap()).unwrap();
     let (exit_code, text) = match kubernetes_operations(&document, &state).await {
         Some(operations) => {
+            assert!(!sandbox.is_empty(), "a Kubernetes target names its sandbox");
             let binding = sandbox_binding(&state, &sandbox);
-            let (_forward, client) = kubernetes_gateway(&operations, &binding).await;
+            let (_forward, client) = kubernetes_gateway(&operations, &binding, None).await;
             let (code, output) = client
                 .exec_bound(&binding, command, Default::default(), 60)
                 .await
@@ -270,7 +752,11 @@ async fn command() {
         }
         None => {
             let command: Vec<&str> = command.iter().map(String::as_str).collect();
-            let output = sandbox_exec(&sandbox, &command).output().unwrap();
+            let output = if sandbox.is_empty() {
+                openshell().args(&command).output().unwrap()
+            } else {
+                sandbox_exec(&sandbox, &command).output().unwrap()
+            };
             let mut text = output.stdout;
             text.extend_from_slice(&output.stderr);
             (output.status.code(), text)
@@ -294,7 +780,7 @@ async fn kubernetes_operations(
     document: &Document,
     state: &std::path::Path,
 ) -> Option<nemoclaw_sdk::kubernetes::operations::Operations> {
-    let kubernetes = document.spec.gateway.as_managed()?.kubernetes.as_deref()?;
+    let kubernetes = document.spec.gateway.as_kubernetes()?;
     let target = nemoclaw_sdk::kubernetes::ClusterTarget {
         kubeconfig: var(&kubernetes.kubeconfig.as_ref().unwrap().env)
             .unwrap()
@@ -415,20 +901,26 @@ fn terminal() {
 
 /// What a terminal shows of `output`, roughly: its text without control
 /// sequences.
-#[cfg(unix)]
 fn visible(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
     let mut shown = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {
         match (character, characters.peek()) {
-            // CSI: parameters and intermediates, then one final byte.
+            // CSI: parameters and intermediates, then one final byte. Cursor
+            // forward, `C`, skips cells that show as spaces.
             ('\x1b', Some('[')) => {
                 characters.next();
+                let mut parameters = String::new();
                 for character in characters.by_ref() {
                     if ('@'..='~').contains(&character) {
+                        if character == 'C' {
+                            let cells = parameters.parse().unwrap_or(1).max(1);
+                            shown.extend(std::iter::repeat_n(' ', cells));
+                        }
                         break;
                     }
+                    parameters.push(character);
                 }
             }
             // OSC, DCS and the like: up to BEL or ST.
@@ -458,10 +950,12 @@ fn visible(output: &[u8]) -> String {
 
 /// The managed Kubernetes gateway that `binding` records, reached as the
 /// SDK's providers reach it: through the port-forward the returned connection
-/// holds, with the token and TLS files in its environment.
+/// holds, with the token and TLS files in its environment. With `published`,
+/// the client dials that endpoint instead of the forward.
 async fn kubernetes_gateway(
     operations: &nemoclaw_sdk::kubernetes::operations::Operations,
     binding: &nemoclaw_sdk::backend::Row,
+    published: Option<&str>,
 ) -> (nemoclaw_sdk::kubernetes::Connection, OpenShell) {
     use nemoclaw_sdk::{
         ObservationError,
@@ -484,7 +978,7 @@ async fn kubernetes_gateway(
     let connection = operations.connect(&spec).await.unwrap();
     let file = |env: &str| FileRef { env: env.into() };
     let gateway = Gateway::External(ExternalGateway {
-        endpoint: connection.endpoint().to_owned(),
+        endpoint: published.unwrap_or(connection.endpoint()).to_owned(),
         credential: Some(SecretRef {
             env: TOKEN_ENV.into(),
         }),
@@ -571,8 +1065,7 @@ async fn admission() {
     let kubernetes = document
         .spec
         .gateway
-        .as_managed()
-        .and_then(|gateway| gateway.kubernetes.as_deref())
+        .as_kubernetes()
         .expect("a kind case has a managed Kubernetes gateway");
     let target = nemoclaw_sdk::kubernetes::ClusterTarget {
         kubeconfig: var(&kubernetes.kubeconfig.as_ref().unwrap().env)
@@ -679,7 +1172,7 @@ const CLEANUP: &str = "(cleanup)";
 
 /// How long each run block took, in order, then the cleanup, from the debug
 /// lines OpenTofu's test runner writes to its core log. `tofu test -json`
-/// can't time them: OpenTofu 1.12 reports a file's runs only after the file
+/// can't time them: OpenTofu 1.13 reports a file's runs only after the file
 /// ends, all with one timestamp. A run lasts until the next run or the
 /// cleanup starts, and the last until the test runner's last line. Only these
 /// lines are read, so no value from the deployment reaches the table.
@@ -890,4 +1383,24 @@ fn timing_tables_list_each_run_in_order_with_their_total() {
 fn visible_text_drops_control_sequences() {
     let output = b"\x1b]0;openclaw tui\x07\x1b(B\x1b[?25l\x1b[1;32mconnected\x1b[0m | idle\r\n\x1b[2Knemoclaw-stub-reply";
     assert_eq!(visible(output), "connected | idle\nnemoclaw-stub-reply");
+}
+
+/// Hermes's terminal UI moves the cursor forward between words instead of
+/// writing spaces.
+#[test]
+fn visible_text_shows_cursor_moves_forward_as_spaces() {
+    let output = b"\x1b[2Cnemoclaw-stub-reply\x1b[1Cbrowser\x1b[Cnotes";
+    assert_eq!(visible(output), "  nemoclaw-stub-reply browser notes");
+}
+
+/// Hermes's dashboard serves its page with the session token in a script.
+#[test]
+fn page_globals_read_the_string_a_script_assigns() {
+    let page = r#"<script>window.__HERMES_SESSION_TOKEN__ = "a-b_c";window.__HERMES_AUTH_REQUIRED__=false;</script>"#;
+    assert_eq!(
+        page_global(page, "__HERMES_SESSION_TOKEN__").as_deref(),
+        Some("a-b_c")
+    );
+    assert_eq!(page_global(page, "__HERMES_AUTH_REQUIRED__"), None);
+    assert_eq!(page_global(page, "__HERMES_BASE_PATH__"), None);
 }

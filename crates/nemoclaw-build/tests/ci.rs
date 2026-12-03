@@ -6,6 +6,13 @@ use nemoclaw_build::ci::{self, Step};
 use std::io::{Cursor, Write};
 
 #[test]
+fn windows_arm64_build_prerequisites_direct_the_user_to_wsl2() {
+    let error = ci::nextest_target("windows_arm64").unwrap_err();
+    assert!(error.contains("WSL2"), "{error}");
+    assert!(error.contains("Linux ARM64"), "{error}");
+}
+
+#[test]
 fn unknown_steps_and_platforms_are_rejected_before_any_work() {
     assert_eq!(Step::parse("contract"), Some(Step::Contract));
     assert_eq!(Step::parse("integration"), Some(Step::Integration));
@@ -49,7 +56,7 @@ fn live_kind_requires_its_bundle_before_downloading_tools_or_creating_a_cluster(
         serde_json::json!({
             "rust":"1.98.1", "protobuf":"36.1", "nextest":"0.9.144",
             "opentofu":"1.12.6", "dockerProvider":"4.6.0", "helmProvider":"3.3.0",
-            "platforms":{}, "images":{"kindNode":"kindest/node@sha256:fixture"}
+            "platforms":{}, "openshellNotices":{}, "images":{"kindNode":"kindest/node@sha256:fixture"}
         })
         .to_string(),
     )
@@ -102,7 +109,7 @@ fn cargo_steps_do_not_inherit_the_package_description_from_cargo_run() {
         serde_json::json!({
             "rust":"1.98.1", "protobuf":"36.1", "nextest":"0.9.144",
             "opentofu":"1.12.6", "dockerProvider":"4.6.0", "helmProvider":"3.3.0",
-            "platforms":{}
+            "platforms":{}, "openshellNotices":{}
         })
         .to_string(),
     )
@@ -148,6 +155,26 @@ fn cargo_steps_do_not_inherit_the_package_description_from_cargo_run() {
         assert!(!names.contains(&removed), "cargo received {removed}");
     }
     assert!(names.contains(&"CARGO_HOME"), "cargo lost CARGO_HOME");
+}
+
+#[test]
+fn free_subnets_exclude_overlapping_networks_and_exhaustion() {
+    use ci::live::free_subnet;
+    for (occupied, expected) in [
+        ("172.30.200.0/23", Some("172.30.202.0/24")),
+        ("172.30.200.128/25", Some("172.30.201.0/24")),
+        ("172.30.0.0/16", None),
+        ("172.31.0.0/16", Some("172.30.200.0/24")),
+        ("fd00::/64", Some("172.30.200.0/24")),
+    ] {
+        assert_eq!(
+            free_subnet(&[occupied.into()], &[]).ok().as_deref(),
+            expected,
+            "{occupied}"
+        );
+    }
+    let full: Vec<_> = (200..=254).map(|n| format!("172.30.{n}.0/24")).collect();
+    assert!(free_subnet(&full, &[]).is_err());
 }
 
 #[test]
@@ -205,11 +232,11 @@ fn gateway_documents_are_fresh_and_avoid_ports_and_subnets_in_use() {
     );
     assert_eq!(value["metadata"]["uid"], first.as_str());
     assert_eq!(value["spec"]["gateway"]["management"], "managed");
+    assert_eq!(value["spec"]["gateway"]["target"]["docker"]["port"], 17950);
     assert_eq!(
-        value["spec"]["gateway"]["endpoint"],
-        "http://127.0.0.1:17950"
+        value["spec"]["gateway"]["target"]["docker"]["networkCIDR"],
+        chosen.as_str()
     );
-    assert_eq!(value["spec"]["gateway"]["networkCIDR"], chosen.as_str());
     assert_eq!(
         value["spec"]["sandboxes"]["assistant"]["image"]["ref"],
         "nc-live@sha256:abc"
@@ -239,7 +266,7 @@ fn gateway_documents_parse_as_current_configuration() {
     });
     let parsed = nemoclaw_sdk::config::Document::parse(document.as_bytes()).unwrap();
     assert_eq!(
-        parsed.spec.gateway.runtime().provider,
+        parsed.spec.gateway.compute_driver(),
         nemoclaw_sdk::config::ComputeDriver::Docker
     );
 }
@@ -370,7 +397,7 @@ fn the_pinned_openshell_cli_matches_the_openshell_version() {
             .unwrap();
         assert!(
             url.starts_with(&format!(
-                "https://github.com/NVIDIA/OpenShell/releases/download/v{version}/openshell-"
+                "https://github.com/ai-openshell/openshell/releases/download/v{version}/openshell-"
             )),
             "{platform}: {url}"
         );

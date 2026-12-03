@@ -12,11 +12,11 @@ metadata:
 spec:
   gateway:
     management: managed
-    runtime:
-      provider: docker
-    endpoint: http://127.0.0.1:17681
-    engine: unix:///var/run/docker.sock
-    networkCIDR: 172.20.0.0/24
+    target:
+      docker:
+        port: 17681
+        engine: unix:///var/run/docker.sock
+        networkCIDR: 172.20.0.0/24
   services:
     ollama-auth:
       kind: ollamaProxy
@@ -34,6 +34,8 @@ spec:
       serviceRef: ollama-auth
   sandboxes:
     assistant:
+      image:
+        ref: nc-fabric@sha256:0000000000000000000000000000000000000000000000000000000000000000
       network:
         tier: isolated
       harness:

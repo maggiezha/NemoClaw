@@ -6,9 +6,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nemoclaw_sdk::config::{Document, InferenceApi, InferenceProviderKind};
+use nemoclaw_sdk::config::{
+    Document, ExternalTarget, InferenceApi, InferenceProviderKind, ManagedTarget,
+};
 use nemoclaw_sdk::discovery::{
-    CredentialRequest, DiscoveryObservations, DiscoveryRequest, ObservationStatus,
+    AgentImagesRequest, DiscoveryObservations, DiscoveryRequest, ObservationStatus,
 };
 use nemoclaw_sdk::inference_discovery::AuthenticationStatus;
 use nemoclaw_sdk::json_schema::schema_accepts;
@@ -25,14 +27,14 @@ use crate::{
     },
     sdk_schema::{
         finite_choices, sdk_discriminator, sdk_exclusive_required_fields, sdk_field_possible,
-        sdk_field_schema, sdk_field_schema_for, sdk_selected_branch,
+        sdk_field_schema, sdk_field_schema_for, sdk_selected_branch, sdk_variant_choice,
     },
     settings::SettingQuestion,
 };
 
 const ROUTE_SELECTION: &str = "route:selection";
-const RUNTIME_PROVIDER: &str = "/spec/gateway/runtime/provider";
-const GATEWAY_ENGINE_PATH: &str = "/spec/gateway/engine";
+/// Where the gateway runs: a keyed union answered by its key, such as `docker`.
+const GATEWAY_TARGET: &str = "/spec/gateway/target";
 
 /// Why an applicable decision is still open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +72,7 @@ enum SdkFieldRole {
     Plain,
     ProviderApi,
     ProviderEndpoint,
-    RuntimeProvider,
+    GatewayTarget,
     GatewayManagement,
     GatewayEngine,
 }
@@ -94,11 +96,11 @@ impl QuestionTarget {
         // A field of a deployment provider, keyed by the provider's name.
         let provider_field =
             segments.len() == 5 && segments[1] == "spec" && segments[2] == "inferenceProviders";
-        let role = if path == RUNTIME_PROVIDER {
-            SdkFieldRole::RuntimeProvider
+        let role = if path == GATEWAY_TARGET {
+            SdkFieldRole::GatewayTarget
         } else if path == "/spec/gateway/management" {
             SdkFieldRole::GatewayManagement
-        } else if path == GATEWAY_ENGINE_PATH {
+        } else if is_gateway_engine(&path) {
             SdkFieldRole::GatewayEngine
         } else if provider_field && segments[4] == "api" {
             SdkFieldRole::ProviderApi
@@ -185,34 +187,14 @@ impl JourneyQuestion {
     }
 }
 
-/// What review says about one checked credential reference.
-#[derive(Clone, Debug)]
-pub struct CredentialNote {
-    text: String,
-    missing: bool,
-}
-
-impl CredentialNote {
-    pub fn text(&self) -> &str {
-        &self.text
-    }
-    /// Whether the user must set the credential before plan can use it: it is
-    /// not set, or could not be read.
-    pub fn is_missing(&self) -> bool {
-        self.missing
-    }
-}
-
 /// A fresh result, recomputed after each answer or catalog change.
 #[derive(Clone, Debug)]
 pub struct JourneyResolution {
     questions: Vec<JourneyQuestion>,
     omitted: Vec<String>,
     kept: Vec<(String, Value)>,
-    defaults: Vec<(String, Value)>,
     warnings: Vec<String>,
     information: Vec<String>,
-    credentials: Vec<CredentialNote>,
     unverified: Vec<String>,
     assessment: PartialAssessment,
     target_required: bool,
@@ -236,22 +218,12 @@ impl JourneyResolution {
     pub fn kept(&self) -> &[(String, Value)] {
         &self.kept
     }
-    /// SDK fields omission left unset, with the value the SDK fills in for
-    /// each, so a frontend can show what applies without saving it.
-    pub fn defaults(&self) -> &[(String, Value)] {
-        &self.defaults
-    }
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
     /// Informational authoring notes; these do not establish compatibility.
     pub fn information(&self) -> &[String] {
         &self.information
-    }
-    /// The availability of each credential reference checked here, for review.
-    /// A reference that was never checked has no entry.
-    pub fn credentials(&self) -> &[CredentialNote] {
-        &self.credentials
     }
     pub fn unverified(&self) -> &[String] {
         &self.unverified
@@ -355,6 +327,24 @@ impl JourneyState {
         );
     }
 
+    /// For the question with ID `question`, when it asks for a sandbox's
+    /// image, the read of the images on the gateway's engine that install the
+    /// sandbox's harness, once both are authored.
+    pub fn agent_images_request(&self, question: &str) -> Option<AgentImagesRequest> {
+        // The journey has one sandbox, so its harness is the one asked about.
+        question
+            .strip_prefix("/spec/sandboxes/")?
+            .strip_suffix("/image/ref")?;
+        let values = &self.authored.values;
+        let (_, engine) = gateway_engine(values)?;
+        let engine = values.pointer(&engine)?.as_str()?;
+        let adapter_id = harness_kind(values)?;
+        (!engine.is_empty() && !adapter_id.is_empty()).then(|| AgentImagesRequest {
+            engine: engine.to_owned(),
+            adapter_id: adapter_id.to_owned(),
+        })
+    }
+
     pub fn values(&self) -> &Value {
         &self.authored.values
     }
@@ -442,6 +432,6 @@ use authored_values::AuthoredValues;
 use decision_record::DecisionRecord;
 use journey_position::JourneyPosition;
 use paths::{
-    escape_pointer, harness_kind, harness_path, native_value, routes_path, scalar_question,
-    settings_path,
+    agent_path, escape_pointer, gateway_engine, gateway_target, harness_kind, harness_path,
+    is_gateway_engine, native_value, routes_path, scalar_question, settings_path,
 };

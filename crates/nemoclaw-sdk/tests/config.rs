@@ -50,7 +50,7 @@ fn unsafe_yaml_and_secret_values_are_rejected_without_echoing_input() {
             "model: qwen3.5:0.8b",
             "model: '${file(\"secret-do-not-print\")}'",
         ),
-        ("provider: docker", "provider: unsupported"),
+        ("docker: {}", "unsupported: {}"),
         ("kind: nvidia.fabric.openclaw", "kind: ' '"),
     ];
     for (from, to) in changes {
@@ -103,7 +103,15 @@ fn managed_gateway_network_is_written_without_leading_zeros() {
     let mut document =
         Document::parse(include_str!("fixtures/config/spark.yaml").as_bytes()).unwrap();
     // Docker rejects the leading zero when it creates the network.
-    document.spec.gateway.as_managed_mut().unwrap().network_cidr = "172.030.110.0/24".into();
+    document
+        .spec
+        .gateway
+        .as_managed_mut()
+        .unwrap()
+        .target
+        .local_mut()
+        .unwrap()
+        .network_cidr = "172.030.110.0/24".into();
     assert!(document.validate().is_err());
 }
 
@@ -151,38 +159,23 @@ fn inference_endpoints_leave_destination_checks_to_openshell() {
 
 #[test]
 fn managed_defaults_and_safety_bounds_match_the_qualified_recipe() {
-    let mut original =
-        Document::parse(include_str!("fixtures/config/spark.yaml").as_bytes()).unwrap();
-    original
-        .spec
-        .sandboxes
-        .get_mut("assistant")
-        .unwrap()
-        .image
-        .ref_ = nemoclaw_sdk::config::DEFAULT_AGENT_IMAGE.into();
+    let original = Document::parse(include_str!("fixtures/config/spark.yaml").as_bytes()).unwrap();
     let mut defaulted = original.clone();
-    defaulted.spec.gateway.endpoint_mut().clear();
-    defaulted
+    let local = defaulted
         .spec
         .gateway
         .as_managed_mut()
         .unwrap()
-        .engine
-        .clear();
+        .target
+        .local_mut()
+        .unwrap();
+    local.port = 0;
+    local.engine.clear();
     let ServiceDefinition::Vllm(service) = defaulted.spec.services.get_mut("qwen").unwrap() else {
         panic!("expected vLLM service");
     };
     service.serving = Default::default();
     service.memory = Default::default();
-    defaulted
-        .spec
-        .sandboxes
-        .get_mut("assistant")
-        .unwrap()
-        .image
-        .ref_
-        .clear();
-    *defaulted.spec.gateway.runtime_mut() = Default::default();
     defaulted
         .spec
         .sandboxes
@@ -307,20 +300,8 @@ fn openclaw_uses_only_fabric_with_external_or_managed_dependencies() {
             .as_mut()
             .unwrap()
             .kind = "nvidia.fabric.openclaw".parse().unwrap();
-        document
-            .spec
-            .sandboxes
-            .get_mut("assistant")
-            .unwrap()
-            .image
-            .ref_
-            .clear();
         document.defaults();
         document.validate().unwrap();
-        assert_eq!(
-            document.spec.sandboxes["assistant"].image.ref_,
-            nemoclaw_sdk::config::DEFAULT_AGENT_IMAGE
-        );
         assert_eq!(
             document
                 .sandbox_harness(document.sandbox("assistant").unwrap())
@@ -495,7 +476,7 @@ fn harness_selection_does_not_determine_service_ownership() {
         "opencode",
     ] {
         for fixture in [
-            include_str!("../../../examples/spark/vllm.yaml"),
+            include_str!("../../../examples/platforms/docker/vllm/dgx-spark/vllm.yaml"),
             include_str!("fixtures/config/managed-ollama.yaml"),
         ] {
             let mut document = Document::parse(fixture.as_bytes()).unwrap();
@@ -515,8 +496,10 @@ fn harness_selection_does_not_determine_service_ownership() {
             );
         }
     }
-    let mut claude =
-        Document::parse(include_str!("../../../examples/spark/vllm.yaml").as_bytes()).unwrap();
+    let mut claude = Document::parse(
+        include_str!("../../../examples/platforms/docker/vllm/dgx-spark/vllm.yaml").as_bytes(),
+    )
+    .unwrap();
     claude
         .spec
         .sandboxes
@@ -632,29 +615,9 @@ fn fabric_harness_identifiers_are_extensible_and_validated() {
 }
 
 #[test]
-fn default_image_is_deployment_policy_independent_of_adapter_identity() {
-    let mut value: Value =
-        serde_saphyr::from_str(include_str!("fixtures/config/local.yaml")).unwrap();
-    value["spec"]["sandboxes"]["assistant"]["harness"]["kind"] = "fixture-new-agent".into();
-    value["spec"]["sandboxes"]["assistant"]
-        .as_object_mut()
-        .unwrap()
-        .remove("image");
-    assert_eq!(
-        Document::parse(serde_json::to_vec(&value).unwrap().as_slice())
-            .unwrap()
-            .spec
-            .sandboxes["assistant"]
-            .image
-            .ref_,
-        nemoclaw_sdk::config::DEFAULT_AGENT_IMAGE
-    );
-}
-
-#[test]
 fn arbitrary_adapter_features_are_preserved_for_fabric_validation() {
     let mut tree: Value = serde_saphyr::from_str(include_str!(
-        "../../../examples/full-featured-openclaw.yaml"
+        "../../../examples/platforms/docker/vllm/remote/amd64/full-featured-openclaw.yaml"
     ))
     .unwrap();
     // The selected image's Fabric schema, not a compiled name list, owns these
@@ -673,7 +636,7 @@ fn native_identifiers_and_model_metadata_do_not_require_sdk_registration() {
         serde_saphyr::from_str(include_str!("fixtures/config/local.yaml")).unwrap();
     let sandbox = &mut tree["spec"]["sandboxes"]["assistant"];
     sandbox["harness"]["kind"] = "fixture-featureful-agent".into();
-    sandbox["agent"]["tools"] = serde_json::json!({"allow":["lookup","custom_search"]});
+    sandbox["agent"]["tools"] = serde_json::json!({"enabled":["lookup","custom_search"]});
     let inference = &mut sandbox["agent"]["inference"];
     inference["default"] = "primary".into();
     let mut second = inference["routes"][0].clone();
@@ -690,11 +653,7 @@ fn native_identifiers_and_model_metadata_do_not_require_sdk_registration() {
     tree["spec"]["sandboxes"]["assistant"]["harness"]["settings"] =
         serde_json::json!({"disclosure":"adapter-defined-mode"});
     Document::parse(serde_json::to_vec(&tree).unwrap().as_slice()).unwrap();
-    for invalid in [
-        serde_json::json!({"allow":[]}),
-        serde_json::json!({"allow":["read","read"]}),
-        serde_json::json!({"disclosure":""}),
-    ] {
+    for invalid in [serde_json::json!(["read"]), serde_json::json!("read")] {
         tree["spec"]["sandboxes"]["assistant"]["agent"]["tools"] = invalid;
         assert!(Document::parse(serde_json::to_vec(&tree).unwrap().as_slice()).is_err());
     }

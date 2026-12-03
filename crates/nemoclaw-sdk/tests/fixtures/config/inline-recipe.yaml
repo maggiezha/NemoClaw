@@ -9,11 +9,11 @@ metadata:
 spec:
   gateway:
     management: managed
-    runtime:
-      provider: docker
-    endpoint: http://127.0.0.1:17705
-    engine: unix:///var/run/docker.sock
-    networkCIDR: 172.30.125.0/24
+    target:
+      docker:
+        port: 17705
+        engine: unix:///var/run/docker.sock
+        networkCIDR: 172.30.125.0/24
   services:
     qwen:
       kind: vllm
@@ -251,6 +251,8 @@ spec:
       serviceRef: qwen
   sandboxes:
     assistant:
+      image:
+        ref: nc-fabric@sha256:0000000000000000000000000000000000000000000000000000000000000000
       network:
         tier: isolated
       harness:

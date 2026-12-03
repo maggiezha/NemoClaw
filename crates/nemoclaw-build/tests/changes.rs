@@ -95,7 +95,7 @@ fn fixture_files() -> Vec<(String, String)> {
             ".github/workflows/bundle-platform.yml",
             "name: native\n".into(),
         ),
-        ("examples/local.yaml", "kind: Deployment\n".into()),
+        ("examples/agents/local.yaml", "kind: Deployment\n".into()),
         ("versions.json", "{}\n".into()),
         (".dockerignore", "*\n".into()),
         (".github/workflows/images.yml", "name: images\n".into()),
@@ -121,8 +121,7 @@ fn fixture_files() -> Vec<(String, String)> {
         ),
         (
             "crates/nemoclaw-e2e/cases/kind-two.yaml",
-            "kind: NemoClawConfig\nspec:\n  gateway:\n    runtime:\n      provider: kubernetes\n"
-                .into(),
+            "kind: NemoClawConfig\nspec:\n  gateway:\n    target:\n      kubernetes: {}\n".into(),
         ),
         (
             "crates/nemoclaw-e2e/tests/e2e/hcl/tests/kind-two.tftest.hcl",
@@ -184,6 +183,16 @@ fn template() -> std::path::PathBuf {
         .collect();
     let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
     let template = root.join(format!("changes-fixture-{key}"));
+    // Nothing changes or removes a complete template, so a test can copy one
+    // without waiting.
+    if complete(&template) {
+        return template;
+    }
+    // Each test runs in its own process. Only the lock's holder checks,
+    // removes or replaces the template, so no test removes a template that
+    // another just built and is copying; the others wait and reuse it.
+    let lock = fs::File::create(root.join(format!("changes-fixture-{key}.lock"))).unwrap();
+    lock.lock().unwrap();
     if complete(&template) {
         return template;
     }
@@ -200,15 +209,11 @@ fn template() -> std::path::PathBuf {
     succeed(building.path(), "git", &["add", "-A"]);
     succeed(building.path(), "git", &["commit", "-q", "-m", "base"]);
     fs::write(building.path().join(".git").join(COMPLETE), "").unwrap();
-    // A cache can restore an incomplete template; replace it. A concurrent
-    // test may finish first; the copies are equivalent.
-    if template.exists() && !complete(&template) {
-        let _ = fs::remove_dir_all(&template);
+    // A cache can restore an incomplete template; replace it.
+    if template.exists() {
+        fs::remove_dir_all(&template).unwrap();
     }
-    let building = building.keep();
-    if fs::rename(&building, &template).is_err() {
-        let _ = fs::remove_dir_all(&building);
-    }
+    fs::rename(building.keep(), &template).unwrap();
     assert!(
         complete(&template),
         "the changes fixture template is incomplete"
@@ -449,7 +454,7 @@ fn live_build_packages_and_their_inputs_run_live_suites() {
             "crates/openshell-provider/src/lib.rs",
             "image/vllm/Dockerfile",
             "image/fabric/Dockerfile",
-            "examples/local.yaml",
+            "examples/agents/local.yaml",
             "versions.json",
             ".config/nextest.toml",
             ".github/workflows/bundle-platform.yml",
@@ -489,7 +494,7 @@ fn documentation_changes_skip_bundle_lifecycle_images_and_live_work() {
     let base = repo.base();
     repo.decide(&[("docs/guide.md", Some("# Changed\n"))], None);
     let plan = repo.plan(&base, false);
-    for step in ["bundle", "lifecycle", "images", "live"] {
+    for step in ["bundle", "lifecycle", "images", "live", "installer"] {
         assert_eq!(plan[step]["run"], false, "{step}: {plan}");
         assert!(
             !plan[step]["reason"]
@@ -498,6 +503,38 @@ fn documentation_changes_skip_bundle_lifecycle_images_and_live_work() {
                 .contains("could not analyze")
         );
     }
+}
+
+#[test]
+fn installer_inputs_select_the_installer_checks_and_a_fresh_bundle() {
+    for path in [
+        "tools/release/macos-installer.rs",
+        "tools/release/macos-installer/welcome.html",
+        "tools/release/windows-installer.rs",
+        "tools/release/windows-installer/NemoClaw.wxs",
+        "crates/nemoclaw-cli/src/deployment.rs",
+    ] {
+        let repo = Repo::new();
+        write(repo.0.path(), path, "// changed\n");
+        let plan = repo.plan("HEAD", true);
+        no_fallback(&plan);
+        assert_eq!(plan["installer"]["run"], true, "{path}: {plan}");
+        assert_eq!(plan["bundle"]["run"], true, "{path}: {plan}");
+    }
+}
+
+#[test]
+fn bundle_changes_outside_the_installer_inputs_skip_the_installer_check() {
+    let repo = Repo::new();
+    write(
+        repo.0.path(),
+        "crates/nemoclaw-sdk/src/lib.rs",
+        "pub fn changed() {}\n",
+    );
+    let plan = repo.plan("HEAD", true);
+    no_fallback(&plan);
+    assert_eq!(plan["bundle"]["run"], true, "{plan}");
+    assert_eq!(plan["installer"]["run"], false, "{plan}");
 }
 
 #[test]
@@ -767,7 +804,7 @@ fn local_execution_skips_bundle_and_lifecycle_but_keeps_ordinary_checks() {
             "cargo",
             r#"#!/bin/sh
 if [ "$1" = metadata ]; then exec "$REAL_CARGO" "$@"; fi
-if [ "$1 $2" = 'nextest --version' ]; then echo 'cargo-nextest 0.9.151'; exit 0; fi
+if [ "$1 $2" = 'nextest --version' ]; then echo 'cargo-nextest 0.9.152'; exit 0; fi
 printf '%s\n' "$*" >> "$CHECK_LOG"
 if [ "$1" = build ]; then
   mkdir -p target/debug
@@ -1263,7 +1300,7 @@ fn the_selection_names_where_each_selected_case_runs() {
     let (_, selection) = repo.selected(&base, &[]);
     assert_eq!(
         selection["runners"],
-        serde_json::json!({"gpu": ["docker-one"], "hosted": [], "live-docker": [], "live-kind": [], "openshift": []}),
+        serde_json::json!({"gpu": ["docker-one"], "dgx-station": [], "dgx-spark": [], "hosted": [], "live-docker": [], "live-kind": [], "openshift": []}),
         "{selection}"
     );
     assert_eq!(
@@ -1296,7 +1333,7 @@ fn all_selects_every_case_without_analysis() {
     );
     assert_eq!(
         selection["runners"],
-        serde_json::json!({"gpu": ["docker-one"], "hosted": [], "live-docker": [], "live-kind": ["kind-two"], "openshift": []}),
+        serde_json::json!({"gpu": ["docker-one"], "dgx-station": [], "dgx-spark": [], "hosted": [], "live-docker": [], "live-kind": ["kind-two"], "openshift": []}),
         "{selection}"
     );
 }
@@ -1429,5 +1466,111 @@ fn live_case_files_are_read_only_by_their_own_case() {
                 );
             }
         }
+    }
+}
+
+/// A page with a STATION-OPENCLAW and a STATION-HERMES row that are on, and
+/// their examples, as `(path, text)` pairs to commit, using `document`.
+fn station_page(document: &str) -> Vec<(String, String)> {
+    let mut files = vec![(
+        "examples/scenarios.md".to_owned(),
+        "| On | ID | Scenario | Example | Needs | Model |\n|---|---|---|---|---|---|\n\
+         | ✅ | STATION-OPENCLAW | x | [o](platforms/openclaw-dgx-station.yaml) | docker | vLLM |\n\
+         | ✅ | STATION-HERMES | x | [h](platforms/hermes-dgx-station.yaml) | docker | vLLM |\n"
+            .to_owned(),
+    )];
+    for harness in ["openclaw", "hermes"] {
+        files.push((
+            format!("examples/platforms/{harness}-dgx-station.yaml"),
+            document.to_owned(),
+        ));
+    }
+    files.push((
+        "crates/nemoclaw-e2e/tests/e2e/hcl/scenarios/lifecycle-model.tftest.hcl".to_owned(),
+        "\n".to_owned(),
+    ));
+    files
+}
+
+#[test]
+fn station_rows_select_by_their_own_example_and_together_by_what_they_share() {
+    for changed in [
+        "examples/platforms/hermes-dgx-station.yaml",
+        "examples/platforms/openclaw-dgx-station.yaml",
+        "crates/nemoclaw-e2e/tests/e2e/hcl/scenarios/lifecycle-model.tftest.hcl",
+        "examples/scenarios.md",
+        "image/vllm/Dockerfile",
+        "docs/guide.md",
+    ] {
+        let repo = Repo::new();
+        let document = fs::read_to_string(
+            repo.0
+                .path()
+                .join("crates/nemoclaw-e2e/cases/docker-one.yaml"),
+        )
+        .unwrap();
+        let files = station_page(&document);
+        let entries: Vec<_> = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), Some(text.as_str())))
+            .collect();
+        let base = repo.commit(&entries);
+        let previous = fs::read_to_string(repo.0.path().join(changed)).unwrap();
+        let marker = if changed.ends_with(".md") {
+            "<!-- changed -->"
+        } else {
+            "# changed"
+        };
+        repo.commit(&[(changed, Some(&format!("{previous}\n{marker}\n")))]);
+        let (_, selection) = repo.selected(&base, &[]);
+        assert_eq!(
+            selection["documents"]["station-hermes"],
+            "examples/platforms/hermes-dgx-station.yaml"
+        );
+        assert_eq!(
+            selection["documents"]["docker-one"],
+            "crates/nemoclaw-e2e/cases/docker-one.yaml"
+        );
+        assert_eq!(
+            selection["scenarios"]["station-hermes"],
+            serde_json::json!({"title": "x", "example": "examples/platforms/hermes-dgx-station.yaml"})
+        );
+        assert!(
+            selection["scenarios"].get("docker-one").is_none(),
+            "A case without a page row has no catalog metadata"
+        );
+        let expected = if changed.contains("hermes") {
+            vec!["station-hermes"]
+        } else if changed.contains("openclaw") {
+            vec!["station-openclaw"]
+        } else if changed == "docs/guide.md" {
+            vec![]
+        } else {
+            vec!["station-hermes", "station-openclaw"]
+        };
+        assert_eq!(
+            selection["runners"]["dgx-station"],
+            serde_json::json!(expected),
+            "{changed}"
+        );
+        assert_eq!(
+            selection["runners"]["gpu"],
+            serde_json::json!(if changed == "image/vllm/Dockerfile" {
+                vec!["docker-one"]
+            } else {
+                vec![]
+            }),
+            "{changed}"
+        );
+        let (_, added) = repo.selected(&base, &["station-hermes"]);
+        let mut expected = expected;
+        if !expected.contains(&"station-hermes") {
+            expected.insert(0, "station-hermes");
+        }
+        assert_eq!(
+            added["runners"]["dgx-station"],
+            serde_json::json!(expected),
+            "add preserves {changed}"
+        );
     }
 }

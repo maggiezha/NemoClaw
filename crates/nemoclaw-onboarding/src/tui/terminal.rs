@@ -4,16 +4,16 @@
 use super::{app::JourneyWizard, logo::BrandImage};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use nemoclaw_authoring::{
-    Capabilities, JourneyQuestionKind, JourneyState, credential_queries, discovery_queries,
-    inference_request_for_document,
+    Capabilities, DiscoveryAssessment, JourneyQuestionKind, JourneyState, credential_queries,
+    discovery_queries, inference_request_for_document,
 };
 use nemoclaw_discovery::Direct;
-use nemoclaw_sdk::discovery::DiscoveryObservations;
+use nemoclaw_sdk::discovery::{DiscoveryObservations, plan_queries};
 use nemoclaw_sdk::{
     CancellationToken, EnvironmentSecrets, Error, config::Document, discovery::DiscoveryQuery,
 };
 use ratatui::{Terminal, TerminalOptions, Viewport, backend::CrosstermBackend, layout::Rect};
-use std::{collections::VecDeque, io, time::Duration};
+use std::{collections::VecDeque, io, path::Path, time::Duration};
 
 struct TerminalGuard {
     brand: Option<BrandImage>,
@@ -53,6 +53,7 @@ pub(crate) async fn run(
     state: JourneyState,
     cancel: &CancellationToken,
     discover: bool,
+    output: &Path,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let mut guard = TerminalGuard::enter()?;
     let area = crossterm::terminal::size().map(|(width, height)| Rect::new(0, 0, width, height))?;
@@ -66,7 +67,8 @@ pub(crate) async fn run(
         },
     )?;
     let mut wizard = JourneyWizard::new(capabilities, state)
-        .with_local_engine_candidates(nemoclaw_discovery::local_engine_candidates());
+        .with_local_engine_candidates(nemoclaw_discovery::local_engine_candidates())
+        .with_output(output.to_owned());
     let mut needs_render = true;
     let mut queued_events = VecDeque::new();
     loop {
@@ -78,23 +80,23 @@ pub(crate) async fn run(
         // question, and credentials at review. The answers depend only on the
         // state and observations, which change only when a render is pending.
         // Each read is attempted once, even when it fails.
-        if discover && needs_render {
-            let queries = target_probe(&wizard);
-            if !queries.is_empty() {
-                terminal.draw(|frame| wizard.render_with_brand(frame, brand))?;
-                if !ask_target(
-                    &mut wizard,
-                    read_target,
-                    queries,
-                    cancel,
-                    &mut queued_events,
-                    poll_pending_event,
-                )
-                .await?
-                {
-                    return Ok(None);
-                }
-            }
+        if discover
+            && needs_render
+            && !discover_before_input(
+                &mut wizard,
+                read_target,
+                cancel,
+                &mut queued_events,
+                poll_pending_event,
+                |wizard| {
+                    terminal
+                        .draw(|frame| wizard.render_with_brand(frame, brand))
+                        .map(|_| ())
+                },
+            )
+            .await?
+        {
+            return Ok(None);
         }
         if needs_render {
             terminal.draw(|frame| wizard.render_with_brand(frame, brand))?;
@@ -125,16 +127,6 @@ pub(crate) async fn run(
         needs_render = true;
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Err(Error::Cancelled.into());
-        }
-        if key.code == KeyCode::Char('o') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            if let Ok(Some(question)) = wizard.question() {
-                if question.required() {
-                    wizard.error = Some("This question is required.".into());
-                } else if let Err(error) = wizard.submit(None) {
-                    wizard.error = Some(error.to_string());
-                }
-            }
-            continue;
         }
         if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
             if wizard.input.is_empty() && !wizard.selection_changed && !wizard.custom_answer {
@@ -179,58 +171,23 @@ pub(crate) async fn run(
         }
         match key.code {
             KeyCode::Esc => return Ok(None),
-            KeyCode::Enter => {
-                if wizard.started
-                    && matches!(wizard.question(), Ok(None))
-                    && discover
-                    && let Some(document) = wizard
-                        .state()
-                        .resolve(&wizard.capabilities)
-                        .ok()
-                        .and_then(|resolution| resolution.materialized_document().cloned())
+            KeyCode::Enter if discover && wizard.reviewing() => {
+                match accept_review(
+                    &mut wizard,
+                    read_target,
+                    cancel,
+                    &mut queued_events,
+                    poll_pending_event,
+                )
+                .await
                 {
-                    let discovery_cancel = cancel.child_token();
-                    let observed = wait_for_discovery(
-                        observe_target(
-                            &document,
-                            wizard.state().current_route(),
-                            &discovery_cancel,
-                        ),
-                        cancel,
-                        &discovery_cancel,
-                        &mut queued_events,
-                        poll_pending_event,
-                    )
-                    .await;
-                    match observed {
-                        Ok(Some(observations)) => wizard.remember(observations),
-                        Ok(None) => return Ok(None),
-                        Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
-                        Err(error) => {
-                            wizard.error = Some(error.to_string());
-                            continue;
-                        }
-                    }
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(Error::Cancelled) => return Err(Error::Cancelled.into()),
+                    Err(error) => wizard.error = Some(error.to_string()),
                 }
-                wizard.advance();
             }
-            KeyCode::Left => wizard.back(),
-            KeyCode::Up => wizard.previous(),
-            KeyCode::Down => wizard.next(),
-            KeyCode::Backspace => {
-                wizard.input.pop();
-            }
-            KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                wizard.input.clear()
-            }
-            KeyCode::Char(character)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                wizard.input.push(character)
-            }
-            _ => {}
+            _ => wizard.press(key),
         }
     }
 }
@@ -298,12 +255,86 @@ pub(super) fn local_engine_probe(wizard: &JourneyWizard) -> Vec<DiscoveryQuery> 
     wizard.observations().missing(&queries)
 }
 
+/// The images that would answer the current sandbox image question, once
+/// they have not been read.
+pub(super) fn agent_images_probe(wizard: &JourneyWizard) -> Option<DiscoveryQuery> {
+    let question = wizard.question().ok()??;
+    let query = DiscoveryQuery::AgentImages(wizard.state().agent_images_request(question.id())?);
+    (!wizard.observations().contains(&query)).then_some(query)
+}
+
 /// Every read the journey needs from the target now and has not made.
 fn target_probe(wizard: &JourneyWizard) -> Vec<DiscoveryQuery> {
     let mut queries = local_engine_probe(wizard);
+    queries.extend(agent_images_probe(wizard));
     queries.extend(model_catalog_probe(wizard));
     queries.extend(credential_probe(wizard));
+    queries.extend(image_probe(wizard));
     queries
+}
+
+/// The engine and image reads plan makes for the current document, once the
+/// journey is at review and each has not been made. The review's Image row
+/// states their verdict, so it shows before Enter saves.
+pub(super) fn image_probe(wizard: &JourneyWizard) -> Vec<DiscoveryQuery> {
+    if !wizard.reviewing() {
+        return Vec::new();
+    }
+    let Some(document) = wizard
+        .resolution()
+        .ok()
+        .and_then(|resolution| resolution.assessment().document().cloned())
+    else {
+        return Vec::new();
+    };
+    let queries: Vec<DiscoveryQuery> = plan_queries(&document)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|query| matches!(query, DiscoveryQuery::Engine(_) | DiscoveryQuery::Fabric(_)))
+        .collect();
+    wizard.observations().missing(&queries)
+}
+
+/// Read the target again for the reviewed document, then save it only when
+/// the target's verdict is the one the review showed; otherwise the review
+/// shows the new verdict and the next Enter saves. `false` means the user
+/// escaped while it was being read.
+pub(super) async fn accept_review(
+    wizard: &mut JourneyWizard,
+    read: impl AsyncFnOnce(
+        Vec<DiscoveryQuery>,
+        &CancellationToken,
+    ) -> Result<DiscoveryObservations, Error>,
+    cancel: &CancellationToken,
+    queued_events: &mut VecDeque<Event>,
+    poll: impl FnMut() -> io::Result<Option<Event>>,
+) -> Result<bool, Error> {
+    let enter = crossterm::event::KeyEvent::from(KeyCode::Enter);
+    let Some(document) = wizard
+        .resolution()
+        .ok()
+        .and_then(|resolution| resolution.materialized_document().cloned())
+    else {
+        wizard.press(enter);
+        return Ok(true);
+    };
+    let queries = discovery_queries(&document, wizard.state().current_route())
+        .map_err(|_| Error::State("invalid discovery selection"))?;
+    let shown = target_verdict(wizard);
+    if !ask_target(wizard, read, queries, cancel, queued_events, poll).await? {
+        return Ok(false);
+    }
+    if target_verdict(wizard) == shown {
+        wizard.press(enter);
+    }
+    Ok(true)
+}
+
+fn target_verdict(wizard: &JourneyWizard) -> Option<DiscoveryAssessment> {
+    wizard
+        .resolution()
+        .ok()
+        .and_then(|resolution| resolution.target_assessment().cloned())
 }
 
 /// The current document's credential references, once the journey is at
@@ -340,6 +371,34 @@ pub(super) fn model_catalog_probe(wizard: &JourneyWizard) -> Option<DiscoveryQue
     (!wizard.observations().contains(&query)).then_some(query)
 }
 
+/// Read what the journey needs from the target before it takes input, drawing
+/// the screen before each read. A read can answer the question on screen, as
+/// the one local image does, and the next question can need a read of its
+/// own, such as the model catalog. `false` means the user escaped.
+pub(super) async fn discover_before_input(
+    wizard: &mut JourneyWizard,
+    read: impl AsyncFn(Vec<DiscoveryQuery>, &CancellationToken) -> Result<DiscoveryObservations, Error>,
+    cancel: &CancellationToken,
+    queued_events: &mut VecDeque<Event>,
+    mut poll: impl FnMut() -> io::Result<Option<Event>>,
+    mut draw: impl FnMut(&JourneyWizard) -> io::Result<()>,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    loop {
+        let queries = target_probe(wizard);
+        if queries.is_empty() {
+            return Ok(true);
+        }
+        draw(wizard)?;
+        let asked = current_question(wizard);
+        if !ask_target(wizard, &read, queries, cancel, queued_events, &mut poll).await? {
+            return Ok(false);
+        }
+        if current_question(wizard) == asked {
+            return Ok(true);
+        }
+    }
+}
+
 /// Ask the target with `read` and keep what it says. `false` means the user
 /// escaped while it was being read, which abandons the questionnaire.
 pub(super) async fn ask_target(
@@ -354,6 +413,8 @@ pub(super) async fn ask_target(
     poll: impl FnMut() -> io::Result<Option<Event>>,
 ) -> Result<bool, Error> {
     let discovery_cancel = cancel.child_token();
+    let asked = current_question(wizard);
+    let queries_for_replay = queries.clone();
     let Some(observed) = wait_for_discovery(
         read(queries, &discovery_cancel),
         cancel,
@@ -365,8 +426,34 @@ pub(super) async fn ask_target(
     else {
         return Ok(false);
     };
+    // The menu this read produces can differ from the one on screen while it
+    // ran: a recommended model the endpoint does not list is dropped, and the
+    // suggestion moves. A key typed before that menu was drawn must not choose
+    // from it, so the user confirms again once they see it.
+    if selects_a_model(&queries_for_replay) {
+        queued_events.clear();
+    }
     wizard.remember(observed);
+    // Keys typed during the read answer the question that was on screen.
+    // When the read answered it, they would answer the next one unseen.
+    if current_question(wizard) != asked {
+        queued_events.retain(|event| !matches!(event, Event::Key(_)));
+    }
     Ok(true)
+}
+
+/// The ID of the question the wizard asks, if it asks one.
+fn current_question(wizard: &JourneyWizard) -> Option<String> {
+    let question = wizard.question().ok()??;
+    Some(question.id().to_owned())
+}
+
+/// Whether answering the question that follows these reads means choosing a
+/// model from the endpoint's catalog.
+fn selects_a_model(queries: &[DiscoveryQuery]) -> bool {
+    queries
+        .iter()
+        .any(|query| matches!(query, DiscoveryQuery::Inference(_)))
 }
 
 /// Read the target directly. A read that fails is an unknown observation,

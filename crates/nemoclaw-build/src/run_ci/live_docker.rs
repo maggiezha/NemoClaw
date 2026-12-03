@@ -131,21 +131,7 @@ const RETAINED: [(&str, &[&str], &[&str]); 3] = [
 /// Remove each UID's labelled objects and its gateway's sandbox objects, then
 /// fail naming any sandbox object OpenShell left and anything that remains.
 fn remove_retained(docker: impl Fn() -> Command, uids: &[String]) -> Result<()> {
-    let list = |args: &[&str], filter: &str| -> Option<Vec<String>> {
-        let output = docker()
-            .args(args)
-            .arg(filter)
-            .stderr(Stdio::inherit())
-            .output()
-            .ok()?;
-        output.status.success().then(|| {
-            String::from_utf8_lossy(&output.stdout)
-                .lines()
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-    };
+    let list = |args: &[&str], filter: &str| live::docker_lines(docker().args(args).arg(filter));
     let mut problems = Vec::new();
     for uid in uids {
         let sandbox = sandbox_filter(uid);
@@ -311,18 +297,27 @@ fn prepare(
         let template = fs::read_to_string(
             Path::new(nemoclaw_build::hcl_cases::DOCUMENTS).join(format!("{case}.yaml")),
         )?;
-        let endpoint = format!("http://127.0.0.1:{}", live::free_port()?);
+        let port = live::free_port()?;
         let document = match case.as_str() {
             // The dummy reports native health, so its whole HCL E2E lifecycle
             // completes.
-            DUMMY_CASE => dummy_case(&template, &uid, &endpoint, &subnet, &dummy)?,
+            DUMMY_CASE => {
+                let bridge = docker_output(&[
+                    "network",
+                    "inspect",
+                    "bridge",
+                    "--format",
+                    "{{(index .IPAM.Config 0).Gateway}}",
+                ])?;
+                dummy_case(&template, &uid, port, &subnet, &dummy, &bridge)?
+            }
             INTERFACES_CASE => {
                 let host = subnet
                     .strip_suffix(".0/24")
                     .map(|prefix| format!("{prefix}.1"))
                     .ok_or("a gateway subnet is a /24")?;
                 let model = (host.as_str(), live::free_port()?);
-                interfaces_case(&template, &uid, &endpoint, &subnet, model, &agent, &hermes)?
+                interfaces_case(&template, &uid, port, &subnet, model, &agent, &hermes)?
             }
             other => {
                 return Err(format!(
@@ -369,21 +364,35 @@ fn prepare(
 /// The reference image's case, which this suite binds to the derived image.
 const DUMMY_CASE: &str = "docker-dummy";
 
-/// The dummy case bound to one run's UID, gateway endpoint, subnet, and image,
-/// and a workspace volume named for the UID, so runs never share one.
+/// The dummy case bound to one run's UID, gateway port, subnet, and image,
+/// a workspace volume named for the UID, so runs never share one, and free
+/// ports for the middleware and effect recorder that `hcl_live::case` serves.
+/// The sandbox reaches the recorder at the gateway network's host address,
+/// which the middleware binding selects, and at `bridge`, the default Docker
+/// bridge's gateway, which it excludes.
 fn dummy_case(
     template: &str,
     uid: &str,
-    endpoint: &str,
+    port: u16,
     subnet: &str,
     image: &str,
+    bridge: &str,
 ) -> Result<String> {
     let zero = format!("nc-live-dummy@sha256:{}", "0".repeat(64));
+    let host = subnet
+        .strip_suffix(".0/24")
+        .map(|prefix| format!("{prefix}.1"))
+        .ok_or("a gateway subnet is a /24")?;
+    // The ports go first, before a random UID or digest could hold one.
     Ok(live::bind_case(
         template,
         &[
+            ("17701", &live::free_port()?.to_string()),
+            ("17702", &live::free_port()?.to_string()),
+            ("172.30.122.1", &host),
+            ("172.17.0.1", bridge),
             ("0b3f1c52-7d0e-4c6a-9a51-2f6c8e4d7a10", uid),
-            ("http://127.0.0.1:17697", endpoint),
+            ("port: 17697", &format!("port: {port}")),
             ("172.30.122.0/24", subnet),
             (&zero, image),
             (
@@ -397,14 +406,14 @@ fn dummy_case(
 /// The case whose agents reach this suite's stub model.
 const INTERFACES_CASE: &str = "docker-openclaw-hermes-interfaces";
 
-/// The interface case bound to one run's UID, gateway endpoint, subnet, stub
+/// The interface case bound to one run's UID, gateway port, subnet, stub
 /// model address and port, which its model provider and a grant name,
 /// OpenClaw and Hermes images, and skills volumes named for the UID, so runs
 /// never share one.
 fn interfaces_case(
     template: &str,
     uid: &str,
-    endpoint: &str,
+    port: u16,
     subnet: &str,
     (model_host, model_port): (&str, u16),
     openclaw: &str,
@@ -421,7 +430,7 @@ fn interfaces_case(
             ("172.30.123.1", model_host),
             ("17699", &model_port),
             ("9d4c1f2e-6b3a-4c8d-a5e7-2f1b0c9d8e76", uid),
-            ("http://127.0.0.1:17698", endpoint),
+            ("port: 17698", &format!("port: {port}")),
             ("172.30.123.0/24", subnet),
             (&format!("nc-fabric@sha256:{zero}"), openclaw),
             (&format!("nc-fabric-hermes@sha256:{zero}"), hermes),
@@ -576,19 +585,15 @@ mod tests {
     #[test]
     fn the_dummy_case_binds_its_identity_gateway_and_image() {
         let template = include_str!("../../../nemoclaw-e2e/cases/docker-dummy.yaml");
-        let bound = super::dummy_case(
-            template,
-            "u-1",
-            "http://127.0.0.1:1",
-            "172.30.9.0/24",
-            "i@1",
-        )
-        .unwrap();
+        let bound =
+            super::dummy_case(template, "u-1", 1025, "172.30.9.0/24", "i@1", "172.17.9.1").unwrap();
         for line in [
             "  uid: u-1",
-            "    networkCIDR: 172.30.9.0/24",
+            "        port: 1025",
+            "        networkCIDR: 172.30.9.0/24",
             "        ref: i@1",
             "              source: hcl-dummy-workspace-u-1",
+            "                  include: [172.30.9.1, 172.17.9.1]",
         ] {
             assert!(bound.lines().any(|bound| bound == line), "{line}");
         }
@@ -602,7 +607,7 @@ mod tests {
         let bound = super::interfaces_case(
             template,
             "u-1",
-            "http://127.0.0.1:1",
+            1025,
             "172.30.9.0/24",
             ("172.30.9.1", 2),
             "o@1",
@@ -611,7 +616,8 @@ mod tests {
         .unwrap();
         for line in [
             "  uid: u-1",
-            "    networkCIDR: 172.30.9.0/24",
+            "        port: 1025",
+            "        networkCIDR: 172.30.9.0/24",
             "      endpoint: http://172.30.9.1:2/v1",
             "        ref: o@1",
             "        ref: h@1",
@@ -706,6 +712,34 @@ esac
             fs::read_to_string(directory.path().join("resources")).unwrap(),
             format!("volume kept {UID_LABEL}=other\n")
         );
+    }
+
+    #[test]
+    fn hardware_cleanup_is_scoped_repeatable_and_refuses_running_or_unobservable_containers() {
+        for (running, unlistable) in [(false, ""), (true, ""), (false, "container\n")] {
+            let directory = tempfile::tempdir().unwrap();
+            let kept = format!("network other {UID_LABEL}=b\nvolume host-cache owner=host\n");
+            let resources = format!(
+                "container init {UID_LABEL}=a{}\nvolume data {UID_LABEL}=a\nnetwork gateway {UID_LABEL}=a\n{kept}",
+                if running { " running" } else { "" }
+            );
+            let docker = fake_docker(directory.path(), &resources, "", unlistable);
+            let result = live::remove_retained(&docker, "a");
+            if running || !unlistable.is_empty() {
+                assert!(result.is_err());
+                assert_eq!(
+                    fs::read_to_string(directory.path().join("resources")).unwrap(),
+                    resources
+                );
+            } else {
+                result.unwrap();
+                live::remove_retained(&docker, "a").unwrap();
+                assert_eq!(
+                    fs::read_to_string(directory.path().join("resources")).unwrap(),
+                    kept
+                );
+            }
+        }
     }
 
     #[test]

@@ -74,9 +74,8 @@ impl Fixture {
             task,
         }
     }
-    /// Serve a Docker-style engine API at an endpoint NemoClaw reaches on this
-    /// platform: a Unix socket, or elsewhere `ssh://127.0.0.1:PORT`, which
-    /// the `nemoclaw-fixture-ssh` relay forwards to a loopback port.
+    /// Serve a Docker-style engine API where this platform's local engines
+    /// listen: a Unix socket, or on Windows a named pipe.
     pub async fn engine(
         handler: impl FnMut(Request) -> Option<(u16, Vec<u8>)> + Send + 'static,
     ) -> Self {
@@ -84,19 +83,55 @@ impl Fixture {
         {
             Self::start(handler).await
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
         {
-            relay_as_ssh();
-            let mut fixture = Self::start_tcp(handler).await;
-            fixture.endpoint = fixture.endpoint.replacen("http://", "ssh://", 1);
-            fixture
+            Self::start_pipe(handler)
+        }
+    }
+    /// Serve on a new named pipe; `endpoint` is `npipe:////./pipe/NAME`.
+    #[cfg(windows)]
+    fn start_pipe(
+        mut handler: impl FnMut(Request) -> Option<(u16, Vec<u8>)> + Send + 'static,
+    ) -> Self {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let name = format!(
+            "nemoclaw-fixture-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let path = format!(r"\\.\pipe\{name}");
+        let mut listening = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&path)
+            .unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                listening.connect().await.unwrap();
+                // A client finds the pipe only while an instance listens.
+                let connected =
+                    std::mem::replace(&mut listening, ServerOptions::new().create(&path).unwrap());
+                serve(connected, &mut handler).await;
+            }
+        });
+        Self {
+            endpoint: format!("npipe:////./pipe/{name}"),
+            _directory: None,
+            task,
         }
     }
     /// Serve on an ephemeral loopback port; `endpoint` is `http://127.0.0.1:PORT`.
     pub async fn start_tcp(
+        handler: impl FnMut(Request) -> Option<(u16, Vec<u8>)> + Send + 'static,
+    ) -> Self {
+        Self::start_tcp_at("127.0.0.1:0", handler).await
+    }
+    /// Serve on a caller-owned address, including a live case's host port.
+    pub async fn start_tcp_at(
+        address: &str,
         mut handler: impl FnMut(Request) -> Option<(u16, Vec<u8>)> + Send + 'static,
     ) -> Self {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
             loop {
@@ -111,35 +146,26 @@ impl Fixture {
         }
     }
 }
-/// Install the relay as `ssh` beside this test executable, once. Windows
-/// resolves a bare program name in the launching executable's directory
-/// before `PATH`, so the engine client reaches the relay without changing the
-/// environment. The relay is built beside the test executables' `deps`.
-#[cfg(not(unix))]
-fn relay_as_ssh() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let executable = std::env::current_exe().unwrap();
-        let deps = executable.parent().unwrap();
-        let relay = deps.parent().unwrap().join(format!(
-            "nemoclaw-fixture-ssh{}",
-            std::env::consts::EXE_SUFFIX
-        ));
-        assert!(
-            relay.is_file(),
-            "{} is missing; build it with cargo build -p nemoclaw-test-fixtures",
-            relay.display()
-        );
-        // Other test executables install it too; replace it atomically.
-        let staged = deps.join(format!("ssh-{}.tmp", std::process::id()));
-        std::fs::copy(&relay, &staged).unwrap();
-        let installed = deps.join(format!("ssh{}", std::env::consts::EXE_SUFFIX));
-        if std::fs::rename(&staged, &installed).is_err() {
-            // A running relay keeps the file open; the installed copy serves.
-            let _ = std::fs::remove_file(&staged);
-            assert!(installed.is_file());
-        }
-    });
+/// A fixture executable from `nemoclaw-test-fixtures` or
+/// `nemoclaw-fixture-provider`, such as the fake `ssh` relay.
+///
+/// Cargo's `CARGO_BIN_EXE_*` names only the executables of a test's own
+/// package, so the test runner names their directory in
+/// `NEMOCLAW_TEST_FIXTURES`: `cargo ci` sets it to `target/debug`, where
+/// Cargo puts a build's executables.
+#[must_use]
+pub fn fixture_executable(name: &str) -> std::path::PathBuf {
+    let directory = std::env::var_os("NEMOCLAW_TEST_FIXTURES").expect(
+        "NEMOCLAW_TEST_FIXTURES must name the directory of the fixture executables, such as $PWD/target/debug after cargo build -p nemoclaw-test-fixtures -p nemoclaw-fixture-provider; cargo ci sets it",
+    );
+    let path =
+        std::path::Path::new(&directory).join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        path.is_file(),
+        "{} is missing; build it with cargo build -p nemoclaw-test-fixtures -p nemoclaw-fixture-provider",
+        path.display()
+    );
+    path
 }
 async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin,

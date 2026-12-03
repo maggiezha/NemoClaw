@@ -413,11 +413,39 @@ resource fabric_agent (version 0)
       > Output schema label.
     timeout_seconds: number, optional
       > Maximum duration of one invocation in seconds.
+    block response_limits: optional
+      > Response and declared-artifact budgets enforced by the SDK.
+      max_artifact_bytes: number, optional
+        > Maximum aggregate uncompressed bytes in unique declared artifact files.
+      max_artifact_file_bytes: number, optional
+        > Maximum uncompressed bytes in one declared artifact file.
+      max_artifact_files: number, optional
+        > Maximum number of unique declared artifact files.
+      max_response_bytes: number, optional
+        > Maximum compact UTF-8 JSON bytes in the normalized RunResult.
   block skills: optional
+    duplicates: string, optional
+      > Policy for two `directories` entries that provide skills with the same
+      > name. Requires `directories`. `None` preserves native handling.
     extensions: string, optional
       > Undeclared properties, as JSON text.
     paths: list(string), optional
       > Skill paths resolved relative to the config base directory.
+    block bundled: optional
+      > Bundled-skill selection. `None` preserves the harness default.
+      enabled: bool, optional
+        > Whether bundled skills load at all.
+      exclude: list(string), optional
+        > Load every bundled skill except these. `None` and `[]` differ.
+      include: list(string), optional
+        > Load only these bundled skills. `None` and `[]` differ.
+    block directories: list
+      > Structured external-skill entries, resolved relative to the config base
+      > directory. Each entry names one skill folder (`skill`) or a folder of
+      > skills (`folder`). Supply only when `paths` is empty; an empty list loads
+      > no external skills. `None` means not set.
+      folder: string, optional
+      skill: string, optional
   block system_stats: optional
     collect: list(string), optional
       > Groups to collect and persist. Omission selects all supported groups.
@@ -481,6 +509,7 @@ data fabric_harnesses (version 0)
   binaries_json: string, computed
   compatibility_status: string, computed
   config_json: string, optional
+  config_provenance_json: string, optional
   engine: string, required
   filesystem_read: list(string), optional
   image: string, required

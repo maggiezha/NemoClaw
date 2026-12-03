@@ -37,7 +37,7 @@ fn schema_failure_names_the_service_field_constraint_and_source_position() {
 
 #[test]
 fn schema_failure_identifies_array_indices_and_expected_type_without_values() {
-    let mut input = source("fabric-openclaw.yaml");
+    let mut input = source("agents/fabric-openclaw.yaml");
     let mut second = input["spec"]["sandboxes"]["assistant"].clone();
     second["agent"]["inference"]["routes"][0]["overrides"] = json!("PRIVATE_SENTINEL");
     input["spec"]["sandboxes"]["second"] = second;
@@ -94,7 +94,7 @@ fn empty_input_is_distinct_from_an_invalid_root_value() {
 
 #[test]
 fn explicit_core_tags_are_rejected_without_rejecting_tag_text_inside_strings() {
-    let input = source("fabric-openclaw.yaml");
+    let input = source("agents/fabric-openclaw.yaml");
     let yaml = serde_saphyr::to_string(&input).unwrap();
     let name = input["metadata"]["name"].as_str().unwrap();
     for replacement in [
@@ -122,7 +122,7 @@ fn explicit_core_tags_are_rejected_without_rejecting_tag_text_inside_strings() {
 
 #[test]
 fn flow_document_columns_count_characters_and_do_not_include_values() {
-    let mut input = source("fabric-openclaw.yaml");
+    let mut input = source("agents/fabric-openclaw.yaml");
     input["spec"]["inferenceProviders"]["local"]["endpoint"] = json!("http://é.example.com/v1");
     input["spec"]["sandboxes"]["assistant"]["agent"]["inference"]["routes"] =
         json!("PRIVATE_SENTINEL");
@@ -142,7 +142,7 @@ fn flow_document_columns_count_characters_and_do_not_include_values() {
 
 #[test]
 fn collection_tags_are_rejected_and_quoted_or_block_tag_text_is_preserved() {
-    let input = source("fabric-openclaw.yaml");
+    let input = source("agents/fabric-openclaw.yaml");
     let yaml = serde_saphyr::to_string(&input).unwrap();
     for tagged in [
         yaml.replacen("metadata:", "metadata: !!map", 1),
@@ -176,8 +176,329 @@ fn a_missing_service_image_reports_the_digest_pin_rule_at_its_service() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("schema at spec.services.qwen (line")
+        error.starts_with("spec.services.qwen (line")
             && error.ends_with(": service image must be pinned by a SHA-256 digest"),
         "{error}"
+    );
+}
+
+fn local_yaml() -> String {
+    std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/agents/local.yaml"),
+    )
+    .unwrap()
+}
+
+/// `examples/agents/local.yaml` after `edit`, which must change it.
+fn edited(edit: impl FnOnce(String) -> String) -> String {
+    let original = local_yaml();
+    let text = edit(original.clone());
+    assert_ne!(text, original, "the edit must change the example");
+    text
+}
+
+/// The 1-based line and character column where `needle` starts in `text`.
+fn position_of(text: &str, needle: &str) -> String {
+    let before = &text[..text.find(needle).unwrap()];
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().unwrap().chars().count() + 1;
+    format!("line {line}, column {column}")
+}
+
+fn rejection(text: &str) -> String {
+    Document::parse(text.as_bytes()).unwrap_err().to_string()
+}
+
+const WEB_SEARCH: &str = "  integrations:\n    search:\n      kind: webSearch\n      provider: brave\n      credential:\n        env: BRAVE_API_KEY\n  sandboxes:\n";
+
+#[test]
+fn schema_rules_without_their_own_message_still_explain_the_failure() {
+    for (text, path, at, constraint) in [
+        (
+            edited(|yaml| yaml.replace("kind: nvidia.fabric.openclaw", "kind: \"\"")),
+            "spec.sandboxes.assistant.harness.kind",
+            "\"\"",
+            "must not be empty",
+        ),
+        (
+            edited(|yaml| {
+                let routes = yaml.find("          routes:").unwrap();
+                format!("{}          routes: []\n", &yaml[..routes])
+            }),
+            "spec.sandboxes.assistant.agent.inference.routes",
+            "[]",
+            "must not be empty",
+        ),
+        (
+            edited(|yaml| {
+                yaml.replace("  sandboxes:\n", WEB_SEARCH).replace(
+                    "        name: main\n",
+                    "        name: main\n        integrationRefs: [search, search]\n",
+                )
+            }),
+            "spec.sandboxes.assistant.agent.integrationRefs",
+            "[search, search]",
+            "must not repeat an entry",
+        ),
+        (
+            edited(|yaml| {
+                yaml.replace(
+                    "      endpoint: http://172.20.0.1:11436/v1\n",
+                    "      serviceRef: ollama\n      credential:\n        env: OPENAI_API_KEY\n",
+                )
+            }),
+            "spec.inferenceProviders.local",
+            "provider: openai",
+            "must not set credential",
+        ),
+        (
+            edited(|yaml| {
+                yaml.replace(
+                    "        ref: nc-fabric@sha256:",
+                    "        metadata:\n          env: IMAGE_METADATA\n        ref: nc-fabric@sha256:",
+                )
+            }),
+            "spec.sandboxes.assistant.image",
+            "metadata:\n          env: IMAGE_METADATA",
+            "image.metadata is available only for Kubernetes and OpenShift; Docker and Podman use engine image inspection",
+        ),
+        (
+            edited(|yaml| yaml.replace("    assistant:\n", "    Assistant_1:\n")),
+            "spec.sandboxes",
+            "Assistant_1",
+            "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+        ),
+    ] {
+        assert_eq!(
+            rejection(&text),
+            format!("{path} ({}): {constraint}", position_of(&text, at))
+        );
+    }
+}
+
+#[test]
+fn a_tag_that_names_no_variant_lists_the_allowed_values() {
+    let text = edited(|yaml| yaml.replace("management: external", "management: extrnal"));
+    assert_eq!(
+        rejection(&text),
+        format!(
+            "spec.gateway.management ({}): must be one of: external, managed",
+            position_of(&text, "extrnal")
+        )
+    );
+    let text = edited(|yaml| {
+        yaml.replace(
+            "  sandboxes:\n",
+            &WEB_SEARCH.replace("kind: webSearch", "kind: websearch"),
+        )
+    });
+    assert_eq!(
+        rejection(&text),
+        format!(
+            "spec.integrations.search.kind ({}): must be one of: api, webSearch",
+            position_of(&text, "websearch")
+        )
+    );
+    let text = edited(|yaml| {
+        yaml.replace(
+            "  sandboxes:\n",
+            &WEB_SEARCH.replace("      kind: webSearch\n", ""),
+        )
+    });
+    assert_eq!(
+        rejection(&text),
+        format!(
+            "spec.integrations.search ({}): required field: \"kind\"; must be one of: api, webSearch",
+            position_of(&text, "provider: brave")
+        )
+    );
+}
+
+#[test]
+fn an_unknown_field_is_reported_at_its_key_with_a_declared_name() {
+    let text = edited(|yaml| yaml.replace("tier: isolated", "teir: isolated"));
+    assert_eq!(
+        rejection(&text),
+        format!(
+            "spec.sandboxes.assistant.network ({}): unknown fields are not allowed; did you mean \"tier\"?",
+            position_of(&text, "teir")
+        )
+    );
+    // Without a close declared name, the error lists the declared ones and
+    // never the key, which can hold any text.
+    for key in ["lables", "PRIVATE_SENTINEL"] {
+        let text = edited(|yaml| {
+            yaml.replace(
+                "  uid: 87d485ad-fba7-4197-9eaa-aa97cc97446b\n",
+                &format!("  uid: 87d485ad-fba7-4197-9eaa-aa97cc97446b\n  {key}: {{team: a}}\n"),
+            )
+        });
+        assert_eq!(
+            rejection(&text),
+            format!(
+                "metadata ({}): unknown fields are not allowed; accepted fields: name, uid",
+                position_of(&text, key)
+            )
+        );
+    }
+}
+
+#[test]
+fn an_integer_beyond_its_rust_type_fails_in_the_schema_at_its_position() {
+    let text = edited(|yaml| {
+        yaml.replace(
+            "      network:\n",
+            "      gpus: 5000000000\n      network:\n",
+        )
+    });
+    assert_eq!(
+        rejection(&text),
+        format!(
+            "spec.sandboxes.assistant.gpus ({}): must be at most 4294967295",
+            position_of(&text, "5000000000")
+        )
+    );
+}
+
+/// The 1-based line and character column where `needle` starts in `text`.
+fn line_column(text: &str, needle: &str) -> (usize, usize) {
+    let before = &text[..text.find(needle).unwrap()];
+    (
+        before.matches('\n').count() + 1,
+        before.rsplit('\n').next().unwrap().chars().count() + 1,
+    )
+}
+
+/// Turns on API-key auth for the example's agent, whose provider has no
+/// credential.
+fn api_key_auth(yaml: String) -> String {
+    yaml.replace(
+        "        name: main\n",
+        "        name: main\n        auth:\n          method: api-key\n",
+    )
+}
+
+const AUTH: &str = "API-key auth must reference the routed provider with a credential";
+
+/// A second sandbox whose route names a provider that doesn't exist.
+const HELPER: &str = "    helper:
+      image:
+        ref: nc-fabric@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      network:
+        tier: isolated
+      harness:
+        kind: nvidia.fabric.openclaw
+      agent:
+        name: helper
+        inference:
+          routes:
+            - name: primary
+              providerRef: locl
+              overrides:
+                model: qwen3.5:0.8b
+";
+
+#[test]
+fn a_semantic_error_names_its_field_and_position() {
+    let text = edited(api_key_auth);
+    let error = Document::parse(text.as_bytes()).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "spec.sandboxes.assistant.agent.auth ({}): {AUTH}",
+            position_of(&text, "method: api-key")
+        )
+    );
+    let [diagnostic] = error.diagnostics() else {
+        panic!("{error}")
+    };
+    let (line, column) = line_column(&text, "method: api-key");
+    assert_eq!(
+        diagnostic.path.as_deref(),
+        Some("spec.sandboxes.assistant.agent.auth")
+    );
+    assert_eq!(
+        (diagnostic.line, diagnostic.column),
+        (Some(line), Some(column))
+    );
+    assert_eq!(diagnostic.message, AUTH);
+}
+
+#[test]
+fn one_run_reports_every_semantic_error_in_document_order() {
+    let text = edited(|yaml| api_key_auth(yaml) + HELPER);
+    assert_eq!(
+        rejection(&text),
+        format!(
+            "2 configuration errors:\n  spec.sandboxes.assistant.agent.auth ({}): {AUTH}\n  spec.sandboxes.helper.agent.inference.routes[0].providerRef ({}): unknown provider \"locl\"; visible definitions: local",
+            position_of(&text, "method: api-key"),
+            position_of(&text, "locl")
+        )
+    );
+}
+
+#[test]
+fn one_run_reports_every_schema_error_in_document_order() {
+    let text = edited(|yaml| {
+        yaml.replace("tier: isolated", "teir: isolated")
+            .replace("management: external", "management: extrnal")
+    });
+    assert_eq!(
+        rejection(&text),
+        format!(
+            "2 configuration errors:\n  spec.gateway.management ({}): must be one of: external, managed\n  spec.sandboxes.assistant.network ({}): unknown fields are not allowed; did you mean \"tier\"?",
+            position_of(&text, "extrnal"),
+            position_of(&text, "teir")
+        )
+    );
+}
+
+#[test]
+fn a_run_reports_the_first_twenty_errors_by_position() {
+    let sandboxes: String = (1..=25)
+        .map(|n| HELPER.replace("helper", &format!("helper{n:02}")))
+        .collect();
+    let text = edited(|yaml| yaml + &sandboxes);
+    let error = rejection(&text);
+    let lines: Vec<_> = error.lines().collect();
+    assert_eq!(
+        lines[0], "25 configuration errors, showing the first 20:",
+        "{error}"
+    );
+    assert_eq!(lines.len(), 21, "{error}");
+    for (shown, n) in lines[1..].iter().zip(1..) {
+        assert!(
+            shown.starts_with(&format!(
+                "  spec.sandboxes.helper{n:02}.agent.inference.routes[0].providerRef (line "
+            )),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn validating_a_document_built_in_code_names_paths_without_positions() {
+    let mut value =
+        serde_json::to_value(Document::parse(local_yaml().as_bytes()).unwrap()).unwrap();
+    value["spec"]["sandboxes"]["assistant"]["agent"]["auth"] = json!({"method": "api-key"});
+    let document: Document = serde_json::from_value(value).unwrap();
+    assert_eq!(
+        document.validate().unwrap_err().to_string(),
+        format!("spec.sandboxes.assistant.agent.auth: {AUTH}")
+    );
+}
+
+#[test]
+fn every_error_inside_the_selected_union_variant_is_reported() {
+    // The external gateway, a union variant, misses its endpoint and has an
+    // unknown key.
+    let text = edited(|yaml| yaml.replace("\n    endpoint: http", "\n    endpiont: http"));
+    assert_eq!(
+        rejection(&text),
+        format!(
+            "2 configuration errors:\n  spec.gateway ({}): required field: \"endpoint\"\n  spec.gateway ({}): unknown fields are not allowed; did you mean \"endpoint\"?",
+            position_of(&text, "management: external"),
+            position_of(&text, "endpiont")
+        )
     );
 }

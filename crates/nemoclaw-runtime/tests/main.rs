@@ -7,7 +7,12 @@
 mod contract;
 #[path = "dependencies.rs"]
 mod dependencies;
+mod dgx_spark;
 #[path = "entrypoint.rs"]
 mod entrypoint;
+mod llama_cpp;
+mod nim;
+#[path = "per_gpu_memory.rs"]
+mod per_gpu_memory;
 #[path = "rtx_spark.rs"]
 mod rtx_spark;

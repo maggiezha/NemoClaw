@@ -8,7 +8,6 @@ use nemoclaw_sdk::{
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
-const CPU_LABEL: &str = "nemoclaw.nvidia.com/cpu-limit-millis";
 const MEMORY_LABEL: &str = "nemoclaw.nvidia.com/memory-limit-gib";
 
 fn label<'a>(container: &'a Value, name: &str) -> Option<&'a str> {
@@ -53,14 +52,12 @@ fn docker_model_limits_reach_opentofu_and_native_container_configuration() {
         let generations = ["managed_gateway", "inference_service", "ollama_service"]
             .map(|kind| (kind.into(), "b".repeat(32)))
             .into();
-        // Kubernetes and `docker --cpus` use a 100 ms CFS period. The kernel
-        // rejects quotas below 1 ms, so limits below 10 millicores use 1 ms as
-        // kubelet does.
-        for (cpu, quota, memory_gib) in [
-            (1250, 125_000, 64),
-            (2000, 200_000, 128),
-            (10, 1000, 48),
-            (1, 1000, 32),
+        // Millicores become the decimal CPU count that `docker --cpus` takes.
+        for (cpu, cpus, memory_gib) in [
+            (1250, "1.25", 64),
+            (2000, "2", 128),
+            (10, "0.01", 48),
+            (1, "0.001", 32),
         ] {
             let mut value = serde_json::to_value(&baseline).unwrap();
             for service in value["spec"]["services"]
@@ -81,12 +78,9 @@ fn docker_model_limits_reach_opentofu_and_native_container_configuration() {
             {
                 let (_, name) = target.address.split_once('.').unwrap();
                 let container = &graph["resource"]["docker_container"][name];
-                assert_eq!(container["cpu_period"], 100_000, "{}", target.kind);
-                assert_eq!(container["cpu_quota"], quota);
-                assert!(container.get("cpus").is_none());
-                // The pinned provider updates memory in place and omits CFS quota
-                // from updates, so both limits force replacement through labels.
-                assert_eq!(label(container, CPU_LABEL), Some(cpu.to_string().as_str()));
+                assert_eq!(container["cpus"], cpus, "{}", target.kind);
+                // The pinned provider updates memory in place, so a memory limit
+                // forces replacement through a label.
                 assert_eq!(
                     label(container, MEMORY_LABEL),
                     Some(memory_gib.to_string().as_str())
@@ -96,9 +90,7 @@ fn docker_model_limits_reach_opentofu_and_native_container_configuration() {
                 let spec: nemoclaw_sdk::managed::Spec =
                     serde_json::from_str(&target.values["spec"]).unwrap();
                 let host = spec.container("/data").unwrap().host_config.unwrap();
-                assert_eq!(host.cpu_period, Some(100_000));
-                assert_eq!(host.cpu_quota, Some(quota));
-                assert!(host.nano_cpus.is_none());
+                assert_eq!(host.nano_cpus, Some(i64::from(cpu) * 1_000_000));
                 assert_eq!(host.memory, Some(memory_gib * gib));
                 assert_eq!(host.memory_swap, host.memory);
             }
@@ -107,7 +99,64 @@ fn docker_model_limits_reach_opentofu_and_native_container_configuration() {
 }
 
 #[test]
-fn omitted_docker_model_limits_keep_independent_legacy_defaults() {
+fn a_named_gpu_reaches_opentofu_and_the_native_device_request() {
+    for input in [
+        include_str!("fixtures/config/spark.yaml"),
+        include_str!("fixtures/config/managed-ollama.yaml"),
+    ] {
+        let baseline = Document::parse(input.as_bytes()).unwrap();
+        let generations = ["managed_gateway", "inference_service", "ollama_service"]
+            .map(|kind| (kind.into(), "b".repeat(32)))
+            .into();
+        for gpu in ["GPU-79b44e99-d10d-a381-8cd6-5ccb073eaea3", "1"] {
+            let mut value = serde_json::to_value(&baseline).unwrap();
+            for service in value["spec"]["services"]
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+            {
+                service["container"] = json!({"gpuDevices": [gpu]});
+            }
+            let document = Document::parse(value.to_string().as_bytes()).unwrap();
+            let exported = serde_json::to_value(&document).unwrap();
+            assert!(
+                exported["spec"]["services"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|service| service["container"]["gpuDevices"] == json!([gpu]))
+            );
+            let graph = compile_runtime(&document, &generations, "0.1.0").unwrap();
+            for target in runtime_targets(&document, &generations)
+                .unwrap()
+                .iter()
+                .filter(|target| {
+                    matches!(target.kind.as_str(), "inference_service" | "ollama_service")
+                })
+            {
+                let (_, name) = target.address.split_once('.').unwrap();
+                let container = &graph["resource"]["docker_container"][name];
+                assert_eq!(
+                    container["gpus"],
+                    format!("device={gpu}"),
+                    "{}",
+                    target.kind
+                );
+                let spec: nemoclaw_sdk::managed::Spec =
+                    serde_json::from_str(&target.values["spec"]).unwrap();
+                let host = spec.container("/data").unwrap().host_config.unwrap();
+                let requests = host.device_requests.unwrap();
+                assert_eq!(requests.len(), 1);
+                assert_eq!(requests[0].device_ids, Some(vec![gpu.to_owned()]));
+                assert_eq!(requests[0].count, None);
+                assert_eq!(requests[0].capabilities, Some(vec![vec!["gpu".to_owned()]]));
+            }
+        }
+    }
+}
+
+#[test]
+fn omitted_docker_model_limits_use_independent_defaults() {
     for input in [
         include_str!("fixtures/config/spark.yaml"),
         include_str!("fixtures/config/managed-ollama.yaml"),
@@ -151,22 +200,16 @@ fn omitted_docker_model_limits_keep_independent_legacy_defaults() {
             let container = &graph["resource"]["docker_container"][name];
             assert_eq!(container["memory"], memory_gib * 1024);
             assert_eq!(container["memory_swap"], container["memory"]);
-            // Only a limit other than the 104 GiB default adds the replacement
-            // label, so containers created before memory limits stay unchanged.
-            if memory_gib == 104 {
-                assert_eq!(label(container, MEMORY_LABEL), None);
-                match &limits {
-                    None => omitted = Some(graph.clone()),
-                    Some(limits) if limits.get("memoryLimitGiB").is_some() => {
-                        assert_eq!(Some(&graph), omitted.as_ref());
-                    }
-                    Some(_) => {}
+            assert_eq!(
+                label(container, MEMORY_LABEL),
+                Some(memory_gib.to_string().as_str())
+            );
+            match &limits {
+                None => omitted = Some(graph.clone()),
+                Some(limits) if limits.get("memoryLimitGiB") == Some(&json!(104)) => {
+                    assert_eq!(Some(&graph), omitted.as_ref());
                 }
-            } else {
-                assert_eq!(
-                    label(container, MEMORY_LABEL),
-                    Some(memory_gib.to_string().as_str())
-                );
+                Some(_) => {}
             }
             let spec: nemoclaw_sdk::managed::Spec =
                 serde_json::from_str(&target.values["spec"]).unwrap();
@@ -176,13 +219,8 @@ fn omitted_docker_model_limits_keep_independent_legacy_defaults() {
             assert_eq!(host.memory, Some(memory_gib * (1_i64 << 30)));
             assert_eq!(host.memory_swap, host.memory);
             if cpu.is_none() {
-                assert!(container.get("cpu_period").is_none());
-                assert!(container.get("cpu_quota").is_none());
                 assert!(container.get("cpus").is_none());
-                assert!(host.cpu_period.is_none());
-                assert!(host.cpu_quota.is_none());
                 assert!(host.nano_cpus.is_none());
-                assert_eq!(label(container, CPU_LABEL), None);
                 assert!(
                     serde_json::to_value(process)
                         .unwrap()
@@ -197,6 +235,8 @@ fn omitted_docker_model_limits_keep_independent_legacy_defaults() {
 #[test]
 fn docker_model_update_policy_does_not_change_runtime_resources() {
     for input in [
+        include_str!("../../nemoclaw-e2e/cases/docker-openclaw-nim.yaml"),
+        include_str!("../../nemoclaw-e2e/cases/docker-openclaw-llama-cpp.yaml"),
         include_str!("fixtures/config/spark.yaml"),
         include_str!("fixtures/config/managed-ollama.yaml"),
     ] {
@@ -225,9 +265,11 @@ fn docker_model_update_policy_does_not_change_runtime_resources() {
 
 #[test]
 fn multiple_services_share_image_acquisition_without_custom_capacity_gates() {
-    let document =
-        Document::parse(include_bytes!("../../../examples/spark/two-models.yaml").as_slice())
-            .unwrap();
+    let document = Document::parse(
+        include_bytes!("../../../examples/platforms/docker/vllm/dgx-spark/two-models.yaml")
+            .as_slice(),
+    )
+    .unwrap();
     let generations: Generations = [
         "workspace",
         "provider",
@@ -395,8 +437,11 @@ fn caller_volumes_remain_external_through_changes_restore_and_recreation() {
     ]}});
     let mut value = serde_json::to_value(baseline).unwrap();
     value["spec"]["sandboxes"]["assistant"]["driverConfig"] = mounts.clone();
+    value["spec"]["gateway"]["config"]["openshell.drivers.docker"] =
+        json!({"allow_driver_config": true});
     let baseline = Document::parse(value.to_string().as_bytes()).unwrap();
-    value["spec"]["sandboxes"]["assistant"]["agent"]["tools"] = json!({"allow": ["fixture-shell"]});
+    value["spec"]["sandboxes"]["assistant"]["agent"]["tools"] =
+        json!({"enabled": ["fixture-shell"]});
     let changed = Document::parse(value.to_string().as_bytes()).unwrap();
 
     for (phase, document, generation) in [
@@ -474,8 +519,8 @@ fn remote_service_is_independent_of_the_external_sandbox_gateway() {
     let document =
         Document::parse(include_bytes!("fixtures/config/spark.yaml").as_slice()).unwrap();
     let mut value = serde_json::to_value(document).unwrap();
-    value["spec"]["gateway"] = json!({"management":"external","endpoint":"http://127.0.0.1:17670"});
-    value["spec"]["gateway"]["runtime"]["provider"] = json!("podman");
+    value["spec"]["gateway"] = json!({"management":"external","endpoint":"http://127.0.0.1:17670",
+        "target":{"podman":{}}});
     value["spec"]["services"]["qwen"]["placement"] =
         json!({"engine":"ssh://operator@gpu-box","networkCIDR":"172.30.119.0/24"});
     value["spec"]["services"]["qwen"]["publication"] =
@@ -509,7 +554,10 @@ fn remote_service_is_independent_of_the_external_sandbox_gateway() {
         "http://10.0.0.8:18888/v1"
     );
     let mut changed_gateway = document.clone();
-    *changed_gateway.spec.gateway.endpoint_mut() = "http://127.0.0.1:17999".into();
+    let nemoclaw_sdk::config::Gateway::External(gateway) = &mut changed_gateway.spec.gateway else {
+        panic!("expected an external gateway");
+    };
+    gateway.endpoint = "http://127.0.0.1:17999".into();
     let original_targets = runtime_targets(&document, &generations).unwrap();
     let changed_targets = runtime_targets(&changed_gateway, &generations).unwrap();
     let by_address = |targets: Vec<nemoclaw_sdk::compile::Target>| {
@@ -656,9 +704,10 @@ fn gateway_readiness_observes_the_exact_docker_provider_container() {
             .starts_with("http://127.0.0.1:")
     );
     assert_eq!(readiness["owner"], document.metadata.uid);
-    let podman =
-        Document::parse(include_bytes!("../../../examples/managed-podman.yaml").as_slice())
-            .unwrap();
+    let podman = Document::parse(
+        include_bytes!("../../../examples/platforms/podman/managed-podman.yaml").as_slice(),
+    )
+    .unwrap();
     let graph = compile_runtime(&podman, &generations, "0.1.0").unwrap();
     assert!(
         graph["data"]
@@ -697,17 +746,21 @@ fn local_gateway_specifications_carry_the_sdk_image_pin() {
     .into_iter()
     .map(|(name, value)| (name.into(), value.into()))
     .collect();
+    // The gateway records the OpenShell telemetry setting this compilation decided.
+    let telemetry = managed::gateway_telemetry_enabled();
+    gateway.insert(managed::TELEMETRY_ATTRIBUTE.into(), telemetry.to_string());
     assert_eq!(values(managed::GATEWAY_KIND), &gateway);
-    let settings = r#""gateway":{"runtime":{"provider":"docker"},"endpoint":"http://127.0.0.1:17681","engine":"unix:///var/run/docker.sock","networkCIDR":"172.30.110.0/24"}"#;
+    let settings = r#""gateway":{"target":{"docker":{"engine":"unix:///var/run/docker.sock","port":17681,"networkCIDR":"172.30.110.0/24"}}}"#;
     let spec = managed::Spec::from_gateway_row(managed::GATEWAY_KIND, &gateway).unwrap();
     assert_eq!(
         spec.json().unwrap(),
         format!(
-            r#"{{"layout":2,"kind":"managed_gateway","name":"nc-68d203b0c7e6083f-gateway","owner":"302ff5e1-088d-42ce-959f-4ff4c3570c13","generation":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",{settings},"image":"{DEFAULT_GATEWAY_IMAGE}"}}"#
+            r#"{{"layout":2,"kind":"managed_gateway","name":"nc-68d203b0c7e6083f-gateway","owner":"302ff5e1-088d-42ce-959f-4ff4c3570c13","generation":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",{settings},"image":"{DEFAULT_GATEWAY_IMAGE}","telemetry":{telemetry}}}"#
         )
     );
-    // Docker gateway data does not depend on the listen endpoint.
+    // Docker gateway data depends on neither the listen endpoint nor telemetry.
     gateway.remove("endpoint");
+    gateway.remove(managed::TELEMETRY_ATTRIBUTE);
     assert_eq!(values(managed::GATEWAY_STORAGE_KIND), &gateway);
     // A service placed on the gateway's engine embeds the same settings.
     assert!(values("inference_service")["spec"].contains(settings));
@@ -720,7 +773,7 @@ fn local_gateways_compile_the_sdk_image_pin_their_documents_do_not_name() {
         .into();
     for source in [
         include_str!("fixtures/config/spark.yaml"),
-        include_str!("../../../examples/managed-podman.yaml"),
+        include_str!("../../../examples/platforms/podman/managed-podman.yaml"),
     ] {
         let document = Document::parse(source.as_bytes()).unwrap();
         let intent = serde_json::to_value(&document).unwrap();
@@ -736,8 +789,8 @@ fn local_gateways_compile_the_sdk_image_pin_their_documents_do_not_name() {
 #[test]
 fn portable_container_memory_limits_cover_shared_memory_and_recipe_preparation_on_docker() {
     for source in [
-        include_str!("../../../examples/spark/vllm.yaml"),
-        include_str!("../../../examples/managed-ollama-gpu.yaml"),
+        include_str!("../../../examples/platforms/docker/vllm/dgx-spark/vllm.yaml"),
+        include_str!("../../../examples/platforms/docker/ollama/dgx-spark/managed-ollama-gpu.yaml"),
         include_str!("fixtures/config/inline-recipe.yaml"),
     ] {
         let mut input: Value = serde_saphyr::from_str(source).unwrap();
@@ -757,6 +810,59 @@ fn portable_container_memory_limits_cover_shared_memory_and_recipe_preparation_o
             );
             input["spec"]["services"]["qwen"]["container"]["memoryLimitGiB"] = json!(20);
             Document::parse(input.to_string().as_bytes()).unwrap();
+        }
+    }
+}
+
+#[test]
+fn recipe_preparation_must_fit_the_effective_docker_container_memory_limit() {
+    let baseline: Value =
+        serde_saphyr::from_str(include_str!("fixtures/config/inline-recipe.yaml")).unwrap();
+    // Container settings, preparation GiB, and the limit a refusal names.
+    for (container, preparation, refused_limit) in [
+        (None, 104, None),
+        (None, 128, Some(104)),
+        (Some(json!({"cpuLimitMillis": 2000})), 104, None),
+        (Some(json!({"cpuLimitMillis": 2000})), 128, Some(104)),
+        (Some(json!({"memoryLimitGiB": 128})), 128, None),
+        (Some(json!({"memoryLimitGiB": 127})), 128, Some(127)),
+        // Host IPC exempts the host's shared memory, not preparation.
+        (
+            Some(json!({"memoryLimitGiB": 4, "sharedMemoryGiB": 8, "ipc": "host"})),
+            4,
+            None,
+        ),
+        (
+            Some(json!({"memoryLimitGiB": 4, "sharedMemoryGiB": 8, "ipc": "host"})),
+            5,
+            Some(4),
+        ),
+    ] {
+        let mut input = baseline.clone();
+        let service = &mut input["spec"]["services"]["qwen"];
+        service.as_object_mut().unwrap().remove("container");
+        if let Some(container) = &container {
+            service["container"] = container.clone();
+        }
+        service["recipe"]["resources"]["preparationMemoryGiB"] = json!(preparation);
+        let result = Document::parse(input.to_string().as_bytes());
+        match refused_limit {
+            None => {
+                result.unwrap_or_else(|error| {
+                    panic!("{container:?} must cover {preparation} GiB: {error}")
+                });
+            }
+            Some(limit) => {
+                let Err(error) = result else {
+                    panic!("{container:?} must refuse {preparation} GiB");
+                };
+                assert!(
+                    error.to_string().contains(&format!(
+                        "container.memoryLimitGiB must cover recipe preparationMemoryGiB; the container limit is {limit} GiB"
+                    )),
+                    "{container:?}: {error}"
+                );
+            }
         }
     }
 }
@@ -817,8 +923,8 @@ fn an_image_pin_or_gateway_port_change_reaches_only_replaceable_processes() {
         json!(format!("fixture-runtime@sha256:{}", "c".repeat(64))),
     );
     let port = changed(
-        &["spec", "gateway", "endpoint"],
-        json!("http://127.0.0.1:17682"),
+        &["spec", "gateway", "target", "docker", "port"],
+        json!(17682),
     );
     let images = |graph: &Value| -> BTreeSet<String> {
         graph["resource"]["docker_image"]

@@ -48,6 +48,19 @@ enum Action {
         #[arg(long)]
         supported: PathBuf,
     },
+    /// Print the versions and digests that a deployment of the release uses.
+    ReleasePins {
+        #[arg(long)]
+        versions: PathBuf,
+        #[arg(long)]
+        inventory: PathBuf,
+        #[arg(long)]
+        tag: String,
+        /// Directory of the release's verified agent .metadata.json bundles.
+        #[cfg(feature = "sdk")]
+        #[arg(long)]
+        agent_metadata: Option<PathBuf>,
+    },
     /// Validate the candidate's inert image catalog with the trusted controller.
     ReleaseCatalog {
         #[arg(long)]
@@ -96,6 +109,18 @@ enum Action {
     Bundle {
         #[arg(long)]
         platform: Option<String>,
+        /// Assemble the release executables already in `target/TARGET/release`,
+        /// such as those `cargo ci bundle --executables` compiled, without
+        /// compiling them; this needs neither the pinned toolchain nor protoc.
+        #[arg(long)]
+        prebuilt: bool,
+    },
+    /// Record the hashes of a bundle's files in its manifest after signing
+    /// changed them, leaving the rest of the manifest as it was.
+    #[cfg(feature = "sdk")]
+    Reseal {
+        /// The bundle directory, such as `dist/PLATFORM`.
+        directory: PathBuf,
     },
     /// Run this platform's `CI / Bundle` steps, or one named step.
     ///
@@ -103,7 +128,8 @@ enum Action {
     /// install the pinned Protocol Buffers compiler before anything needs it.
     Ci {
         /// One step: tools, fmt, clippy, build, test, schema, bundle, contract,
-        /// or integration; archive, live-docker, and live-kind run only when named.
+        /// or integration. Steps run only when named: archive, live-images,
+        /// live-docker, and live-kind.
         step: Option<String>,
         /// Override the detected PR base (fallback: origin/v1), including local edits.
         #[arg(long, conflicts_with_all = ["step", "partition", "archive_file", "images", "images_commit", "hcl_cases"])]
@@ -114,7 +140,7 @@ enum Action {
         /// Print the selected steps and their plan as JSON without running checks.
         #[arg(long, conflicts_with_all = ["step", "partition", "archive_file", "images", "images_commit", "hcl_cases"])]
         dry_run: bool,
-        /// Nextest partition for an explicitly selected contract or integration run (for example slice:1/2).
+        /// Nextest partition for an explicitly selected test, contract, or integration run (for example slice:1/2).
         #[arg(long)]
         partition: Option<String>,
         /// Run contract, integration, or live tests from a nextest archive instead of compiling them.
@@ -133,6 +159,11 @@ enum Action {
         /// every case placed on it.
         #[arg(long, value_name = "CASES")]
         hcl_cases: Option<String>,
+        /// With `bundle`, compile only these comma-separated bundle executables,
+        /// without the build tool or assembly, so that CI can compile parts of
+        /// a bundle on separate runners for `bundle --prebuilt` to assemble.
+        #[arg(long, value_name = "EXECUTABLES")]
+        executables: Option<String>,
     },
     /// Build agent images with their installed Fabric metadata, or qualify them.
     Images {
@@ -238,7 +269,9 @@ enum FernAction {
         #[arg(long)]
         url: String,
     },
-    /// Publish main and v1 from a tagged v1 release; needs FERN_TOKEN.
+    /// Publish only the v1 Product to official staging; needs FERN_TOKEN.
+    Staging,
+    /// Publish only the v1 Product from a final v1 release tag; needs FERN_TOKEN.
     Public,
 }
 #[derive(Subcommand)]
@@ -302,6 +335,9 @@ struct Pins {
     #[cfg(feature = "sdk")]
     #[serde(rename = "helmProvider")]
     helm_provider: String,
+    #[cfg(feature = "sdk")]
+    #[serde(rename = "openshellNotices")]
+    openshell_notices: BTreeMap<String, Artifact>,
     platforms: std::collections::BTreeMap<String, std::collections::BTreeMap<String, Artifact>>,
     /// Pinned OpenShell images; the Docker live tests pull these.
     #[serde(default)]
@@ -359,7 +395,22 @@ fn run(command: &mut Command) -> Result<()> {
 fn sources() -> Result<Vec<(String, Vec<u8>)>> {
     Ok(nemoclaw_build::source_inputs(Path::new("."))?)
 }
-#[cfg(feature = "sdk")]
+/// The packages whose release executables a bundle ships.
+const BUNDLE_PACKAGES: [&str; 4] = [
+    "nemoclaw-cli",
+    "nemoclaw-provider",
+    "openshell-provider",
+    "fabric-provider",
+];
+/// The bundle's executables, which those packages build.
+const BUNDLE_EXECUTABLES: [&str; 6] = [
+    "nemoclaw",
+    "terraform-provider-openshell",
+    "terraform-provider-fabric",
+    "terraform-provider-vllm",
+    "terraform-provider-ollama",
+    "terraform-provider-host",
+];
 fn target(platform: &str) -> Result<&'static str> {
     Ok(match platform {
         "linux_arm64" => "aarch64-unknown-linux-gnu",
@@ -370,10 +421,19 @@ fn target(platform: &str) -> Result<&'static str> {
         _ => return Err("unsupported platform".into()),
     })
 }
-#[cfg(feature = "sdk")]
-fn build(packages: &[&str], target: &str) -> Result<()> {
+/// Compile the bundle's release executables, or only those named. Cargo
+/// resolves features for every bundle package either way, so that a part of
+/// the bundle compiles its dependencies as the whole bundle does and reuses
+/// their cached builds.
+fn build(
+    executables: &[&str],
+    target: &str,
+    version: &str,
+    configure: &dyn Fn(&mut Command),
+) -> Result<()> {
     let root = std::env::current_dir()?;
     let mut command = cargo();
+    configure(&mut command);
     command.args([
         "build",
         "--locked",
@@ -382,12 +442,16 @@ fn build(packages: &[&str], target: &str) -> Result<()> {
         target,
         "--timings",
     ]);
-    for package in packages {
+    for package in BUNDLE_PACKAGES {
         command.args(["-p", package]);
+    }
+    for executable in executables {
+        command.args(["--bin", executable]);
     }
     command
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
         .env("CARGO_TARGET_DIR", root.join("target"))
+        .env("NEMOCLAW_BUNDLE_VERSION", version)
         .env(
             "RUSTFLAGS",
             format!("--remap-path-prefix={}=/workspace", root.display()),
@@ -405,7 +469,7 @@ fn executable(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 #[cfg(feature = "sdk")]
-async fn bundle(pins: &Pins, platform: &str) -> Result<()> {
+async fn bundle(pins: &Pins, platform: &str, prebuilt: bool) -> Result<()> {
     let artifact = pins
         .platforms
         .get(platform)
@@ -427,35 +491,44 @@ async fn bundle(pins: &Pins, platform: &str) -> Result<()> {
             .ok_or("missing Helm provider platform pin")?,
     )
     .await?;
-    let version = nemoclaw_build::BUILDER_SOURCE_VERSION.to_owned();
-    nemoclaw_build::verify_source_version(&version, &sources()?)?;
+    let source = nemoclaw_build::BUILDER_SOURCE_VERSION;
+    nemoclaw_build::verify_source_version(source, &sources()?)?;
+    // Prebuilt parts carry the version compiled into their CLI, which a later
+    // attempt of the run that assembles them keeps.
+    let version = match fs::read_to_string(nemoclaw_build::BUNDLE_VERSION_FILE) {
+        Ok(recorded) if prebuilt => {
+            let recorded = recorded.trim().to_owned();
+            if recorded.is_empty()
+                || !recorded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            {
+                return Err(format!("invalid recorded bundle version {recorded:?}").into());
+            }
+            recorded
+        }
+        _ => nemoclaw_build::bundle_version(Path::new("."), source)?,
+    };
     let target = target(platform)?;
-    build(
-        &[
-            "nemoclaw-cli",
-            "nemoclaw-provider",
-            "openshell-provider",
-            "fabric-provider",
-        ],
-        target,
-    )?;
-    nemoclaw_build::verify_source_version(&version, &sources()?)?;
+    if !prebuilt {
+        build(&[], target, &version, &|_| {})?;
+    }
+    nemoclaw_build::verify_source_version(source, &sources()?)?;
     fs::create_dir_all("dist")?;
     let temporary = tempfile::tempdir_in("dist")?;
     let root = temporary.path();
     fs::create_dir_all(root.join("bin"))?;
     fs::create_dir_all(root.join("libexec"))?;
-    let openshell =
-        format!("providers/registry.opentofu.org/nvidia/openshell/{version}/{platform}");
+    let openshell = format!("providers/nvidia.github.io/nemoclaw/openshell/{version}/{platform}");
     fs::create_dir_all(root.join(&openshell))?;
-    let fabric = format!("providers/registry.opentofu.org/nvidia/fabric/{version}/{platform}");
+    let fabric = format!("providers/nvidia.github.io/nemoclaw/fabric/{version}/{platform}");
     fs::create_dir_all(root.join(&fabric))?;
     // The vllm, ollama, and host providers build from the nemoclaw-provider package.
-    let vllm = format!("providers/registry.opentofu.org/nvidia/vllm/{version}/{platform}");
+    let vllm = format!("providers/nvidia.github.io/nemoclaw/vllm/{version}/{platform}");
     fs::create_dir_all(root.join(&vllm))?;
-    let ollama = format!("providers/registry.opentofu.org/nvidia/ollama/{version}/{platform}");
+    let ollama = format!("providers/nvidia.github.io/nemoclaw/ollama/{version}/{platform}");
     fs::create_dir_all(root.join(&ollama))?;
-    let host = format!("providers/registry.opentofu.org/nvidia/host/{version}/{platform}");
+    let host = format!("providers/nvidia.github.io/nemoclaw/host/{version}/{platform}");
     fs::create_dir_all(root.join(&host))?;
     let extension = if platform.starts_with("windows") {
         ".exe"
@@ -511,6 +584,29 @@ async fn bundle(pins: &Pins, platform: &str) -> Result<()> {
         .files
         .insert(tofu.clone(), bundle::hash_file(&root.join(tofu))?);
     fs::create_dir_all(root.join("licenses"))?;
+    // OpenShell publishes its CLI only for the platforms versions.json pins it on.
+    if let Some(pin) = pins
+        .platforms
+        .get(platform)
+        .and_then(|p| p.get("openshell"))
+    {
+        let archive = download(pin).await?;
+        // Extract apart from libexec, so the archive cannot replace libexec/tofu.
+        let unpacked = tempfile::tempdir()?;
+        let binary = nemoclaw_build::ci::install_openshell(&archive, &unpacked.path().join("cli"))?;
+        let name = "libexec/openshell";
+        fs::copy(binary, root.join(name))?;
+        manifest
+            .files
+            .insert(name.into(), bundle::hash_file(&root.join(name))?);
+        for (name, pin) in &pins.openshell_notices {
+            let path = format!("licenses/{name}");
+            fs::write(root.join(&path), download(pin).await?)?;
+            manifest
+                .files
+                .insert(path.clone(), bundle::hash_file(&root.join(path))?);
+        }
+    }
     let license = "licenses/OpenTofu-LICENSE";
     fs::write(
         root.join(license),
@@ -540,7 +636,7 @@ async fn bundle(pins: &Pins, platform: &str) -> Result<()> {
             platform,
         )?);
     nemoclaw_build::schema::add_to_bundle(root, &mut manifest)?;
-    nemoclaw_build::verify_source_version(&version, &sources()?)?;
+    nemoclaw_build::verify_source_version(source, &sources()?)?;
     fs::write(
         root.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
@@ -556,9 +652,40 @@ async fn bundle(pins: &Pins, platform: &str) -> Result<()> {
     );
     Ok(())
 }
+/// Signing changes a bundle's executables, and `Bundle::open` refuses files
+/// whose hashes differ from the manifest's.
+#[cfg(feature = "sdk")]
+fn reseal(directory: &Path) -> Result<()> {
+    let path = directory.join("manifest.json");
+    let mut manifest: Manifest = serde_json::from_slice(&fs::read(&path)?)?;
+    for (name, digest) in &mut manifest.files {
+        *digest = bundle::hash_file(&directory.join(name))?;
+    }
+    fs::write(&path, serde_json::to_vec_pretty(&manifest)?)?;
+    Ok(())
+}
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Action::ReleasePins {
+        versions,
+        inventory,
+        tag,
+        #[cfg(feature = "sdk")]
+        agent_metadata,
+    } = &cli.command
+    {
+        let pins =
+            nemoclaw_build::release_pins::pins(&fs::read(versions)?, &fs::read(inventory)?, tag)?;
+        #[cfg(feature = "sdk")]
+        let pins = if let Some(directory) = agent_metadata {
+            nemoclaw_build::release_pins::with_agent_metadata(&pins, directory)?
+        } else {
+            pins
+        };
+        println!("{pins}");
+        return Ok(());
+    }
     if let Action::ReleaseCatalog {
         catalog,
         candidate_revision,
@@ -658,9 +785,14 @@ async fn main() -> Result<()> {
                 pull_request,
                 url,
             } => fern::comment(&repository, pull_request, &url),
+            FernAction::Staging => fern::staging(root),
             FernAction::Public => fern::public(root, &fern::Release::from_environment()),
         }
         .map_err(Into::into);
+    }
+    #[cfg(feature = "sdk")]
+    if let Action::Reseal { directory } = &cli.command {
+        return reseal(directory);
     }
     #[cfg(feature = "sdk")]
     if let Action::Schema { check } = cli.command {
@@ -682,6 +814,7 @@ async fn main() -> Result<()> {
                 targets,
             } => {
                 nemoclaw_build::images::fetch_sources(root).await?;
+                nemoclaw_build::images::check_image_store()?;
                 let cache = gha_cache.map(|scope| nemoclaw_build::images::GhaCache {
                     scope,
                     save: save_gha_cache,
@@ -798,11 +931,32 @@ async fn main() -> Result<()> {
         base,
         full,
         dry_run,
+        executables,
     } = &cli.command
     {
         if hcl_cases.is_some() && !matches!(step.as_deref(), Some("live-docker" | "live-kind")) {
             return Err("--hcl-cases requires ci live-docker or live-kind".into());
         }
+        let executables: Option<Vec<&str>> = match executables.as_deref() {
+            None => None,
+            Some(_) if step.as_deref() != Some("bundle") => {
+                return Err("--executables requires ci bundle".into());
+            }
+            Some(list) => {
+                let executables: Vec<&str> = list.split(',').map(str::trim).collect();
+                if !executables
+                    .iter()
+                    .all(|executable| BUNDLE_EXECUTABLES.contains(executable))
+                {
+                    return Err(format!(
+                        "--executables takes only the bundle's executables: {}",
+                        BUNDLE_EXECUTABLES.join(", ")
+                    )
+                    .into());
+                }
+                Some(executables)
+            }
+        };
         let hcl_cases: Option<Vec<String>> = hcl_cases.as_deref().map(|cases| {
             cases
                 .split(',')
@@ -811,8 +965,10 @@ async fn main() -> Result<()> {
                 .map(str::to_owned)
                 .collect()
         });
-        if partition.is_some() && !matches!(step.as_deref(), Some("contract" | "integration")) {
-            return Err("--partition requires ci contract or integration".into());
+        if partition.is_some()
+            && !matches!(step.as_deref(), Some("test" | "contract" | "integration"))
+        {
+            return Err("--partition requires ci test, contract, or integration".into());
         }
         if archive_file.is_some()
             && !matches!(
@@ -887,8 +1043,20 @@ async fn main() -> Result<()> {
                 hcl_cases: hcl_cases.as_deref(),
             },
             plan.as_ref(),
+            executables.as_deref(),
         )
         .await;
+    }
+    // Assembling compiles nothing, so it needs neither the pinned toolchain
+    // nor protoc; CI assembles split bundles on a runner that has neither.
+    #[cfg(feature = "sdk")]
+    if let Action::Bundle {
+        platform,
+        prebuilt: true,
+    } = cli.command
+    {
+        let pins: Pins = serde_json::from_slice(&fs::read("versions.json")?)?;
+        return bundle(&pins, &platform::select(platform, bundle::platform)?, true).await;
     }
     let pins: Pins = serde_json::from_slice(&fs::read("versions.json")?)?;
 
@@ -903,10 +1071,13 @@ async fn main() -> Result<()> {
         Action::Schema { .. } | Action::Docs { .. } | Action::Fern { .. } => {
             unreachable!("documentation generation returned before build tool checks")
         }
+        #[cfg(feature = "sdk")]
+        Action::Reseal { .. } => unreachable!("resealing returned before build tool checks"),
         Action::Ci { .. }
         | Action::ReleaseGate(..)
         | Action::ReleaseVerifyPromotion { .. }
         | Action::ReleaseMonitorPlan { .. }
+        | Action::ReleasePins { .. }
         | Action::ReleaseCatalog { .. }
         | Action::ReleaseMonitorVerify { .. }
         | Action::ReleaseAssess { .. }
@@ -917,7 +1088,7 @@ async fn main() -> Result<()> {
             unreachable!("CI, image, change, and timing commands returned before build tool checks")
         }
         #[cfg(feature = "sdk")]
-        Action::Bundle { platform } => {
+        Action::Bundle { platform, .. } => {
             if !run_ci::protoc_matches(&run_ci::protoc_command(&pins.protobuf), &pins.protobuf) {
                 return Err(
                     "build requires the pinned Protocol Buffers compiler; run cargo ci tools"
@@ -925,7 +1096,7 @@ async fn main() -> Result<()> {
                 );
             }
 
-            bundle(&pins, &platform::select(platform, bundle::platform)?).await
+            bundle(&pins, &platform::select(platform, bundle::platform)?, false).await
         }
     }
 }

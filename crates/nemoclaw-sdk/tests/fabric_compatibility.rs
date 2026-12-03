@@ -36,6 +36,7 @@ fn an_image_without_the_selected_adapter_is_unsupported_on_the_adapter_id() {
         &FabricRequirements {
             configuration,
             filesystem_read: None,
+            provenance: Default::default(),
         },
     );
     assert_eq!(report.status, Support::Unsupported);
@@ -55,26 +56,33 @@ fn public_fabric_configuration_passes_through_without_overriding_deployment_bind
     use nemoclaw_sdk::config::Document;
     let mut input: serde_json::Value =
         serde_saphyr::from_str(include_str!("fixtures/config/local.yaml")).unwrap();
-    input["spec"]["sandboxes"]["assistant"]["harness"]["config"] = json!({
-        "mcp":{"servers":{"custom":{"transport":"stdio","url":"owned-fixture","exposure":"harness_native"}}},
-        "relay":{"plugins":{"dynamic":[{"manifest":"/plugins/example/relay-plugin.toml","config":{"mode":"route"}}]}},
-        "skills":{"paths":["/sandbox/workspace/skills/supplied-skill"]},
-        "runtime":{"max_turns":3}
-    });
+    let agent = &mut input["spec"]["sandboxes"]["assistant"]["agent"];
+    agent["mcp"] = json!({"servers":{"custom":{"transport":"stdio","url":"owned-fixture","exposure":"harness_native"}}});
+    agent["skills"] = json!({"paths":["/sandbox/workspace/skills/supplied-skill"]});
+    agent["tools"] = json!({"enabled":["read"],"blocked":["exec"]});
+    let harness = &mut input["spec"]["sandboxes"]["assistant"]["harness"];
+    harness["relay"] = json!({"plugins":{"dynamic":[{"manifest":"/plugins/example/relay-plugin.toml","config":{"mode":"route"}}]}});
+    harness["telemetry"] = json!({"providers":{"relay":{}}});
+    harness["runtime"] = json!({"max_turns":3,"timeout_seconds":900});
     let doc = Document::parse(input.to_string().as_bytes()).unwrap();
     let actual =
         nemoclaw_sdk::fabric_config::for_sandbox(&doc, doc.sandbox("assistant").unwrap()).unwrap();
     assert_eq!(actual["runtime"]["max_turns"], 3);
+    assert_eq!(actual["runtime"]["timeout_seconds"], 900);
+    assert_eq!(actual["runtime"]["artifacts"], "/sandbox/artifacts");
+    for (owner, section) in [
+        ("agent", "mcp"),
+        ("agent", "tools"),
+        ("harness", "relay"),
+        ("harness", "telemetry"),
+    ] {
+        assert_eq!(
+            actual[section], input["spec"]["sandboxes"]["assistant"][owner][section],
+            "{section} reaches Fabric unchanged"
+        );
+    }
     assert_eq!(
-        actual["mcp"],
-        input["spec"]["sandboxes"]["assistant"]["harness"]["config"]["mcp"]
-    );
-    assert_eq!(
-        actual["relay"],
-        input["spec"]["sandboxes"]["assistant"]["harness"]["config"]["relay"]
-    );
-    assert_eq!(
-        actual["skills"], input["spec"]["sandboxes"]["assistant"]["harness"]["config"]["skills"],
+        actual["skills"], input["spec"]["sandboxes"]["assistant"]["agent"]["skills"],
         "skills must pass through without driverConfig"
     );
     input["spec"]["sandboxes"]["assistant"]["driverConfig"] = json!({"docker": {"mounts": [
@@ -84,14 +92,15 @@ fn public_fabric_configuration_passes_through_without_overriding_deployment_bind
     let actual =
         nemoclaw_sdk::fabric_config::for_sandbox(&doc, doc.sandbox("assistant").unwrap()).unwrap();
     assert_eq!(
-        actual["skills"], input["spec"]["sandboxes"]["assistant"]["harness"]["config"]["skills"],
+        actual["skills"], input["spec"]["sandboxes"]["assistant"]["agent"]["skills"],
         "workspace mounts must not add or replace skill paths"
     );
-    input["spec"]["sandboxes"]["assistant"]["harness"]["config"]["models"] =
-        json!({"default":{"base_url":"https://substituted.invalid"}});
+    input["spec"]["sandboxes"]["assistant"]["harness"]["runtime"]["artifacts"] =
+        json!("/elsewhere");
     let doc = Document::parse(input.to_string().as_bytes()).unwrap();
     assert!(
-        nemoclaw_sdk::fabric_config::for_sandbox(&doc, doc.sandbox("assistant").unwrap()).is_err()
+        nemoclaw_sdk::fabric_config::for_sandbox(&doc, doc.sandbox("assistant").unwrap()).is_err(),
+        "an authored section cannot change a deployment-owned field"
     );
 }
 
@@ -107,6 +116,7 @@ fn a_different_fabric_revision_is_left_to_fabric() {
         &FabricRequirements {
             configuration: config(),
             filesystem_read: None,
+            provenance: Default::default(),
         },
     );
     assert_eq!(report.status, Support::Supported, "{report:?}");
@@ -130,6 +140,7 @@ fn explicit_filesystem_policy_must_allow_the_image_runtime_directory() {
     let grants = |grants: Vec<&str>| FabricRequirements {
         configuration: config(),
         filesystem_read: Some(grants.into_iter().map(str::to_owned).collect()),
+        provenance: Default::default(),
     };
     let report = assess_fabric(
         &catalog,
@@ -152,6 +163,7 @@ fn explicit_filesystem_policy_must_allow_the_image_runtime_directory() {
     let without_policy = FabricRequirements {
         configuration: config(),
         filesystem_read: None,
+        provenance: Default::default(),
     };
     assert_eq!(
         assess_fabric(&catalog, &without_policy).status,
@@ -174,6 +186,7 @@ fn image_compatibility_needs_no_bridge_record() {
     let request = FabricRequirements {
         configuration: config(),
         filesystem_read: None,
+        provenance: Default::default(),
     };
     let catalog = catalog();
     assert_eq!(
@@ -206,6 +219,7 @@ fn relocated_image_runtime_read_requirements_replace_client_layout_assumptions()
             &FabricRequirements {
                 configuration: config(),
                 filesystem_read: Some(paths.into_iter().map(String::from).collect()),
+                provenance: Default::default(),
             },
         );
         assert_eq!(report.status, expected, "{:?}", report.checks);
@@ -228,6 +242,7 @@ fn explicit_filesystem_grants_reject_nul_in_required_paths_and_grants() {
             &FabricRequirements {
                 configuration: config(),
                 filesystem_read: Some(vec![grant.into()]),
+                provenance: Default::default(),
             },
         );
         assert_eq!(report.status, Support::Unsupported, "{path:?} in {grant:?}");
@@ -238,11 +253,10 @@ fn explicit_filesystem_grants_reject_nul_in_required_paths_and_grants() {
     }
 }
 
-/// Whether a harness accepts a configuration is Fabric's to decide, when the
-/// agent is configured in its sandbox. NemoClaw only establishes that the image
-/// provides the selected adapter.
+/// Fabric decides whether an adapter accepts a configuration, and planning asks
+/// it: a setting that its settings schema refuses fails the plan, naming the field.
 #[test]
-fn whether_a_harness_accepts_a_configuration_is_left_to_fabric() {
+fn planning_reports_settings_the_adapters_schema_refuses() {
     use nemoclaw_sdk::fabric_capabilities::{FabricRequirements, Support, assess_fabric};
     let mut configuration = config();
     // The adapter's settings schema allows a budget of at most 8.
@@ -252,14 +266,16 @@ fn whether_a_harness_accepts_a_configuration_is_left_to_fabric() {
         &FabricRequirements {
             configuration,
             filesystem_read: None,
+            provenance: Default::default(),
         },
     );
-    assert_eq!(report.status, Support::Supported, "{:?}", report.checks);
+    assert_eq!(report.status, Support::Unsupported, "{:?}", report.checks);
     assert!(
         report
             .checks
             .iter()
-            .all(|check| check.requirement != "fabric_plan"),
+            .any(|check| check.status == Support::Unsupported
+                && check.reason.starts_with("harness.settings.budget:")),
         "{:?}",
         report.checks
     );
@@ -274,12 +290,18 @@ fn rejected_interfaces(
     use nemoclaw_sdk::fabric_capabilities::{FabricRequirements, Support, assess_fabric};
     let mut configuration = config();
     configuration["harness"]["adapter_id"] = adapter_id.into();
+    configuration["models"]["default"]["api_key_env"] = "FIXTURE_API_KEY".into();
     configuration["harness"]["settings"] = json!({ "interfaces": interfaces });
+    if adapter_id == "org.fixture.new-adapter" {
+        // The fixture's settings schema requires a mode.
+        configuration["harness"]["settings"]["mode"] = "simple".into();
+    }
     let report = assess_fabric(
         catalog,
         &FabricRequirements {
             configuration,
             filesystem_read: None,
+            provenance: Default::default(),
         },
     );
     let rejected: Vec<String> = report
@@ -287,7 +309,7 @@ fn rejected_interfaces(
         .iter()
         .filter(|check| check.status == Support::Unsupported)
         .map(|check| {
-            assert_eq!(check.requirement, "harness_interfaces", "{check:?}");
+            assert_eq!(check.requirement, "fabric_configuration", "{check:?}");
             check
                 .reason
                 .split_once(':')
@@ -345,30 +367,18 @@ fn planning_rejects_interfaces_and_fields_the_adapter_does_not_declare() {
         rejected_interfaces(&catalog, adapter, json!({"terminal": {}})),
         ["harness.settings.interfaces.terminal"]
     );
+    // Fabric stops at the first refused setting, so each is tried alone.
     assert_eq!(
         rejected_interfaces(
             &catalog,
             adapter,
-            json!({"dashboard": {"port": 9119, "public_origins": ["https://a.example"]}, "api": {"port": 8642}})
+            json!({"dashboard": {"port": 9119, "public_origins": ["https://a.example"]}})
         ),
-        [
-            "harness.settings.interfaces.api",
-            "harness.settings.interfaces.dashboard.public_origins"
-        ]
-    );
-}
-
-/// An adapter whose descriptor declares no interfaces supports none.
-#[test]
-fn an_adapter_without_an_interface_declaration_supports_no_interfaces() {
-    let adapter = "org.fixture.new-adapter";
-    assert_eq!(
-        rejected_interfaces(&catalog(), adapter, json!({"dashboard": {"port": 9119}})),
-        ["harness.settings.interfaces.dashboard"]
+        ["harness.settings.interfaces.dashboard.public_origins"]
     );
     assert_eq!(
-        rejected_interfaces(&catalog(), adapter, json!(true)),
-        ["harness.settings.interfaces"]
+        rejected_interfaces(&catalog, adapter, json!({"api": {"port": 8642}})),
+        ["harness.settings.interfaces.api"]
     );
 }
 
@@ -434,11 +444,13 @@ fn a_rejected_interface_value_is_not_echoed() {
     let mut configuration = config();
     configuration["harness"]["settings"] =
         json!({"interfaces": {"dashboard": {"port": "\u{1b}[31mPRIVATE"}}});
+    configuration["harness"]["settings"]["mode"] = "simple".into();
     let report = assess_fabric(
         &catalog_with_interfaces(),
         &FabricRequirements {
             configuration,
             filesystem_read: None,
+            provenance: Default::default(),
         },
     );
     let reasons: Vec<&str> = report
@@ -460,11 +472,10 @@ fn a_rejected_interface_value_is_not_echoed() {
     );
 }
 
-/// Only the interfaces are checked: settings outside them, and combinations
-/// across them, such as OpenClaw's port_range with a dashboard port, are
-/// Fabric's to check when it plans the agent.
+/// Conditions across settings, such as OpenClaw's port_range with a dashboard
+/// port inside it, are Fabric's rules, and planning applies them.
 #[test]
-fn settings_outside_the_interfaces_are_left_to_fabric() {
+fn planning_applies_fabric_conditions_across_settings() {
     use nemoclaw_sdk::fabric_capabilities::{FabricRequirements, Support, assess_fabric};
     let mut configuration = config();
     configuration["harness"]["adapter_id"] = "nvidia.fabric.openclaw".into();
@@ -477,9 +488,10 @@ fn settings_outside_the_interfaces_are_left_to_fabric() {
         &FabricRequirements {
             configuration,
             filesystem_read: None,
+            provenance: Default::default(),
         },
     );
-    assert_eq!(report.status, Support::Supported, "{:?}", report.checks);
+    assert_eq!(report.status, Support::Unsupported, "{:?}", report.checks);
 }
 
 /// A name that isn't safe to print is reported without echoing it.
@@ -523,16 +535,13 @@ fn the_bundled_adapters_accept_their_p0_interfaces_only() {
         rejected_interfaces(
             &catalog,
             hermes,
-            json!({"dashboard": {"port": 9119, "public_origins": ["https://h.example"]}, "terminal": {}})
+            json!({"dashboard": {"port": 9119, "public_origins": ["https://h.example"]}})
         ),
-        [
-            "harness.settings.interfaces.dashboard.public_origins",
-            "harness.settings.interfaces.terminal"
-        ]
+        ["harness.settings.interfaces.dashboard.public_origins"]
     );
     assert_eq!(
         rejected_interfaces(&catalog, "nvidia.fabric.pi", json!({"terminal": {}})),
-        ["harness.settings.interfaces.terminal"]
+        ["harness.settings.interfaces"]
     );
     // Each HTTP interface needs its exact port, within the adapter's range.
     for (adapter, interfaces, rejected) in [
@@ -579,13 +588,52 @@ fn agents_keep_their_state_where_the_adapter_accepts_it() {
         let doc = nemoclaw_sdk::config::Document::parse(text).unwrap();
         nemoclaw_sdk::fabric_config::for_sandbox(&doc, doc.sandboxes().next().unwrap()).unwrap()
     };
-    let hermes = project(include_bytes!("../../../examples/fabric-hermes.yaml"));
+    let hermes = project(include_bytes!(
+        "../../../examples/agents/fabric-hermes.yaml"
+    ));
     assert_eq!(hermes["runtime"]["keep_state"], true, "{hermes}");
-    let openclaw = project(include_bytes!("../../../examples/openclaw.yaml"));
-    assert!(
-        openclaw["runtime"].get("keep_state").is_none(),
-        "{openclaw}"
-    );
+    let openclaw = project(include_bytes!("../../../examples/agents/openclaw.yaml"));
+    assert_eq!(openclaw["runtime"]["keep_state"], true, "{openclaw}");
+    let remote = project(include_bytes!(
+        "../../../examples/agents/fabric-remote-agent.yaml"
+    ));
+    assert!(remote["runtime"].get("keep_state").is_none(), "{remote}");
+}
+
+/// An image built from another Fabric revision can carry an adapter that
+/// doesn't keep its state in an agent-named folder, although the CLI's bundled
+/// one does (#14798). Planning against that image passes: the agent runs
+/// without kept state instead of failing on a field the user never wrote.
+#[test]
+fn an_image_whose_adapter_keeps_no_state_runs_without_kept_state() {
+    use nemoclaw_sdk::{
+        discovery::{DiscoveryQuery, plan_queries},
+        fabric_capabilities::{Support, assess_fabric},
+    };
+    let mut image = FabricCatalog::bundled_ref().clone();
+    for adapter in &mut image.adapters {
+        if let Some(accepts) = adapter.descriptor["config"]["accepts"].as_array_mut() {
+            accepts.retain(|field| field != "runtime.keep_state");
+        }
+    }
+    let document = nemoclaw_sdk::config::Document::parse(
+        include_bytes!("../../../examples/agents/fabric-hermes.yaml").as_slice(),
+    )
+    .unwrap();
+    let mut checked = 0;
+    for query in plan_queries(&document).unwrap() {
+        let DiscoveryQuery::Fabric(request) = query else {
+            continue;
+        };
+        assert_eq!(
+            request.requirements.configuration["runtime"]["keep_state"],
+            true
+        );
+        let report = assess_fabric(&image, &request.requirements);
+        assert_eq!(report.status, Support::Supported, "{:?}", report.checks);
+        checked += 1;
+    }
+    assert!(checked > 0);
 }
 
 #[test]
@@ -593,7 +641,7 @@ fn generated_base_urls_go_only_to_adapters_that_accept_them() {
     // Fabric rejects a normalized field an adapter does not accept, so the SDK
     // sends its generated base URL only where the descriptor accepts one.
     let remote = nemoclaw_sdk::config::Document::parse(
-        include_bytes!("../../../examples/fabric-remote-agent.yaml").as_slice(),
+        include_bytes!("../../../examples/agents/fabric-remote-agent.yaml").as_slice(),
     )
     .unwrap();
     let config =
@@ -609,7 +657,7 @@ fn generated_base_urls_go_only_to_adapters_that_accept_them() {
     );
 
     let openclaw = nemoclaw_sdk::config::Document::parse(
-        include_bytes!("../../../examples/openclaw.yaml").as_slice(),
+        include_bytes!("../../../examples/agents/openclaw.yaml").as_slice(),
     )
     .unwrap();
     let config =
@@ -626,7 +674,7 @@ fn opencode_trusts_the_plain_http_model_hosts_the_deployment_names() {
     // Fabric's OpenCode adapter refuses a plain-HTTP model endpoint outside
     // loopback unless its harness settings list the host, so the deployment
     // lists the hosts of the endpoints it sends.
-    let text = include_str!("../../../examples/fabric-opencode.yaml");
+    let text = include_str!("../../../examples/agents/fabric-opencode.yaml");
     let project = |text: &str| {
         let doc = nemoclaw_sdk::config::Document::parse(text.as_bytes()).unwrap();
         nemoclaw_sdk::fabric_config::for_sandbox(&doc, doc.sandboxes().next().unwrap()).unwrap()
@@ -665,7 +713,7 @@ fn opencode_trusts_the_plain_http_model_hosts_the_deployment_names() {
     assert_eq!(config["harness"]["settings"], json!({}), "{config}");
 
     // Pi declares the setting too, for its Relay gateway.
-    let pi = project(include_str!("../../../examples/fabric-pi.yaml"));
+    let pi = project(include_str!("../../../examples/agents/fabric-pi.yaml"));
     assert_eq!(
         pi["harness"]["settings"]["insecure_http_model_hosts"],
         json!(["172.20.0.1"]),
@@ -673,7 +721,7 @@ fn opencode_trusts_the_plain_http_model_hosts_the_deployment_names() {
     );
 
     // Hermes declares no such setting, and Fabric rejects undeclared settings.
-    let hermes = project(include_str!("../../../examples/fabric-hermes.yaml"));
+    let hermes = project(include_str!("../../../examples/agents/fabric-hermes.yaml"));
     assert!(
         hermes["models"]["default"]["base_url"]
             .as_str()
@@ -684,10 +732,45 @@ fn opencode_trusts_the_plain_http_model_hosts_the_deployment_names() {
 }
 
 #[test]
+fn openclaw_fetches_hosts_that_policy_dns_answers() {
+    // OpenShell's policy DNS answers every name from 198.18.0.0/15 and decides
+    // each connection itself; OpenClaw's fetch tools refuse that range unless
+    // told it belongs to such a proxy.
+    let text = include_str!("../../../examples/agents/openclaw.yaml");
+    let project = |text: &str| {
+        let doc = nemoclaw_sdk::config::Document::parse(text.as_bytes()).unwrap();
+        nemoclaw_sdk::fabric_config::for_sandbox(&doc, doc.sandboxes().next().unwrap()).unwrap()
+    };
+    let config = project(text);
+    assert_eq!(
+        config["harness"]["settings"]["tools"]["web"]["fetch"]["ssrfPolicy"],
+        json!({"allowRfc2544BenchmarkRange": true}),
+        "{config}"
+    );
+
+    // An authored value stays, beside the harness's other tools settings.
+    let authored = text.replace(
+        "        kind: nvidia.fabric.openclaw\n",
+        "        kind: nvidia.fabric.openclaw\n        settings:\n          tools:\n            toolSearch: false\n            web:\n              fetch:\n                ssrfPolicy:\n                  allowRfc2544BenchmarkRange: false\n",
+    );
+    assert_ne!(authored, text);
+    let config = project(&authored);
+    assert_eq!(
+        config["harness"]["settings"]["tools"],
+        json!({"toolSearch": false, "web": {"fetch": {"ssrfPolicy": {"allowRfc2544BenchmarkRange": false}}}}),
+        "{config}"
+    );
+
+    // Hermes declares no such setting, and Fabric rejects undeclared settings.
+    let hermes = project(include_str!("../../../examples/agents/fabric-hermes.yaml"));
+    assert_eq!(hermes["harness"]["settings"], json!({}), "{hermes}");
+}
+
+#[test]
 fn declared_model_extensions_get_the_provider_api_and_authored_fields() {
     // Pi declares `api`, `context_window`, and `max_tokens` as model extensions.
     let pi = nemoclaw_sdk::config::Document::parse(
-        include_bytes!("../../../examples/fabric-pi.yaml").as_slice(),
+        include_bytes!("../../../examples/agents/fabric-pi.yaml").as_slice(),
     )
     .unwrap();
     let model = &nemoclaw_sdk::fabric_config::for_sandbox(&pi, pi.sandbox("assistant").unwrap())
@@ -696,13 +779,33 @@ fn declared_model_extensions_get_the_provider_api_and_authored_fields() {
     assert_eq!(model["context_window"], 32768, "{model}");
     assert_eq!(model["max_tokens"], 4096, "{model}");
 
-    // OpenClaw declares no model `api`, so none is sent.
-    let text = include_str!("../../../examples/openclaw.yaml");
+    // OpenClaw declares a model `api` too, so it calls each provider with
+    // the API the provider declares: an anthropic provider gets the Messages
+    // API, which carries the key in x-api-key where OpenShell places it.
+    let text = include_str!("../../../examples/agents/openclaw.yaml");
     let openclaw = nemoclaw_sdk::config::Document::parse(text.as_bytes()).unwrap();
     let config =
         nemoclaw_sdk::fabric_config::for_sandbox(&openclaw, openclaw.sandbox("assistant").unwrap())
             .unwrap();
-    assert!(config["models"]["default"].get("api").is_none(), "{config}");
+    assert_eq!(
+        config["models"]["default"]["api"], "openai-responses",
+        "{config}"
+    );
+    let anthropic = text.replace(
+        "      provider: openai\n      api: openai-responses\n",
+        "      provider: anthropic\n      api: anthropic-messages\n",
+    );
+    assert_ne!(anthropic, text);
+    let anthropic = nemoclaw_sdk::config::Document::parse(anthropic.as_bytes()).unwrap();
+    let config = nemoclaw_sdk::fabric_config::for_sandbox(
+        &anthropic,
+        anthropic.sandbox("assistant").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        config["models"]["default"]["api"], "anthropic-messages",
+        "{config}"
+    );
 
     // Extensions cannot replace a field the deployment sets.
     let reserved = text.replace(
@@ -719,7 +822,7 @@ fn declared_model_extensions_get_the_provider_api_and_authored_fields() {
 
 #[test]
 fn routes_set_the_harness_provider_and_sampling() {
-    let text = include_str!("../../../examples/openclaw.yaml");
+    let text = include_str!("../../../examples/agents/openclaw.yaml");
     let plain = nemoclaw_sdk::config::Document::parse(text.as_bytes()).unwrap();
     let model =
         &nemoclaw_sdk::fabric_config::for_sandbox(&plain, plain.sandbox("assistant").unwrap())
@@ -752,92 +855,82 @@ fn routes_set_the_harness_provider_and_sampling() {
 /// accepts as a legacy extension field.
 const NO_TUNING: &str = "nvidia.fabric.codex";
 
+/// What planning reports as unsupported for the document's sandboxes: the
+/// error that stops the queries from being built, or the reasons of every
+/// unsupported check on the bundled catalog. Plan fails on either, before any
+/// resource changes.
+fn plan_rejections(input: &serde_json::Value) -> Vec<String> {
+    use nemoclaw_sdk::{
+        discovery::{DiscoveryQuery, plan_queries},
+        fabric_capabilities::{Support, assess_fabric},
+    };
+    let document = nemoclaw_sdk::config::Document::parse(input.to_string().as_bytes()).unwrap();
+    let queries = match plan_queries(&document) {
+        Ok(queries) => queries,
+        Err(error) => return vec![error.to_string()],
+    };
+    queries
+        .into_iter()
+        .filter_map(|query| match query {
+            DiscoveryQuery::Fabric(request) => Some(request),
+            _ => None,
+        })
+        .flat_map(|request| {
+            assess_fabric(FabricCatalog::bundled_ref(), &request.requirements)
+                .checks
+                .into_iter()
+                .filter(|check| check.status == Support::Unsupported)
+                .map(|check| check.reason)
+        })
+        .collect()
+}
+
+/// The shipped example with its harness replaced.
+fn example_with_harness(kind: &str) -> serde_json::Value {
+    let mut input: serde_json::Value =
+        serde_saphyr::from_str(include_str!("../../../examples/agents/openclaw.yaml")).unwrap();
+    input["spec"]["sandboxes"]["assistant"]["harness"]["kind"] = json!(kind);
+    input
+}
+
+const ROUTE: &str = "spec.sandboxes[assistant].agent.inference.routes[primary]";
+
 #[test]
-fn model_tuning_rejects_fields_the_adapter_does_not_accept() {
-    let text = include_str!("../../../examples/openclaw.yaml");
+fn planning_rejects_model_tuning_the_adapter_does_not_accept() {
     for (authored, value) in [
         ("maxTokens", json!(8192)),
         ("temperature", json!(0.2)),
         ("topP", json!(0.9)),
     ] {
-        let mut input: serde_json::Value = serde_saphyr::from_str(text).unwrap();
-        input["spec"]["sandboxes"]["assistant"]["harness"]["kind"] = json!(NO_TUNING);
+        let mut input = example_with_harness(NO_TUNING);
         input["spec"]["sandboxes"]["assistant"]["agent"]["inference"]["routes"][0]["overrides"] =
             json!({"model":"test-model", authored:value});
-        let document = nemoclaw_sdk::config::Document::parse(input.to_string().as_bytes()).unwrap();
-        let error = nemoclaw_sdk::fabric_config::for_sandbox(
-            &document,
-            document.sandbox("assistant").unwrap(),
-        )
-        .expect_err("unsupported authored tuning must not reach Fabric");
-        let message = error.to_string();
-        assert!(message.contains("assistant"), "{message}");
+        let rejections = plan_rejections(&input);
         assert!(
-            message.contains(&format!(
-                "spec.sandboxes[assistant].agent.inference.routes[primary].overrides.{authored}"
-            )),
-            "{message}"
-        );
-        let generations = [
-            "workspace",
-            "provider",
-            "sandbox",
-            "managed_gateway",
-            "inference_service",
-        ]
-        .map(|kind| (kind.into(), "a".repeat(32)))
-        .into();
-        let error = nemoclaw_sdk::compile::compile(&document, &generations, "0.1.0")
-            .expect_err("planning must reject unsupported model tuning");
-        let message = error.to_string();
-        assert!(message.contains("assistant"), "{message}");
-        assert!(
-            message.contains(&format!("overrides.{authored}")),
-            "{message}"
+            rejections
+                .iter()
+                .any(|reason| reason.contains(&format!("{ROUTE}.overrides.{authored}"))),
+            "{authored}: {rejections:?}"
         );
     }
 }
 
 #[test]
-fn model_extensions_cannot_bypass_adapter_tuning_acceptance() {
+fn planning_rejects_extension_tuning_the_adapter_does_not_accept() {
     for (field, value) in [
         ("max_tokens", json!(8192)),
         ("temperature", json!(0.2)),
         ("top_p", json!(0.9)),
     ] {
-        let mut input: serde_json::Value =
-            serde_saphyr::from_str(include_str!("../../../examples/openclaw.yaml")).unwrap();
-        input["spec"]["sandboxes"]["assistant"]["harness"]["kind"] = json!(NO_TUNING);
+        let mut input = example_with_harness(NO_TUNING);
         input["spec"]["sandboxes"]["assistant"]["agent"]["inference"]["routes"][0]["overrides"] =
             json!({"model":"test-model", "extensions": {field:value}});
-        let document = nemoclaw_sdk::config::Document::parse(input.to_string().as_bytes()).unwrap();
-        let error = nemoclaw_sdk::fabric_config::for_sandbox(
-            &document,
-            document.sandbox("assistant").unwrap(),
-        )
-        .expect_err("extensions must not bypass adapter acceptance");
+        let rejections = plan_rejections(&input);
         assert!(
-            error
-                .to_string()
-                .contains(&format!("overrides.extensions.{field}")),
-            "{error}"
-        );
-        let generations = [
-            "workspace",
-            "provider",
-            "sandbox",
-            "managed_gateway",
-            "inference_service",
-        ]
-        .map(|kind| (kind.into(), "a".repeat(32)))
-        .into();
-        let error = nemoclaw_sdk::compile::compile(&document, &generations, "0.1.0")
-            .expect_err("compilation must reject unsupported extension tuning");
-        assert!(
-            error
-                .to_string()
-                .contains(&format!("overrides.extensions.{field}")),
-            "{error}"
+            rejections
+                .iter()
+                .any(|reason| reason.contains(&format!("{ROUTE}.overrides.extensions.{field}"))),
+            "{field}: {rejections:?}"
         );
     }
 }
@@ -845,10 +938,8 @@ fn model_extensions_cannot_bypass_adapter_tuning_acceptance() {
 #[test]
 fn rejected_tuning_names_the_referenced_inference_definition() {
     for shared in [false, true] {
-        let mut input: serde_json::Value =
-            serde_saphyr::from_str(include_str!("../../../examples/openclaw.yaml")).unwrap();
+        let mut input = example_with_harness(NO_TUNING);
         let sandbox = &mut input["spec"]["sandboxes"]["assistant"];
-        sandbox["harness"]["kind"] = json!(NO_TUNING);
         let mut inference = sandbox["agent"]
             .as_object_mut()
             .unwrap()
@@ -863,20 +954,61 @@ fn rejected_tuning_names_the_referenced_inference_definition() {
             sandbox["inferences"]["shared"] = inference;
             "spec.sandboxes[assistant].inferences[shared].routes[primary].overrides.maxTokens"
         };
-        let document = nemoclaw_sdk::config::Document::parse(input.to_string().as_bytes()).unwrap();
-        let error = nemoclaw_sdk::fabric_config::for_sandbox(
-            &document,
-            document.sandbox("assistant").unwrap(),
-        )
-        .expect_err("unsupported tuning must name its declaration");
-        assert!(error.to_string().contains(expected), "{error}");
+        let rejections = plan_rejections(&input);
+        assert!(
+            rejections.iter().any(|reason| reason.contains(expected)),
+            "{rejections:?}"
+        );
     }
+}
+
+/// Codex's descriptor accepts neither `tools.enabled` nor `tools.blocked`.
+#[test]
+fn planning_rejects_tool_settings_the_adapter_does_not_accept() {
+    let mut input = example_with_harness(NO_TUNING);
+    input["spec"]["sandboxes"]["assistant"]["agent"]["inference"]["routes"][0]["overrides"] =
+        json!({"model":"test-model"});
+    input["spec"]["sandboxes"]["assistant"]["agent"]["tools"] = json!({"enabled": ["bash"]});
+    let rejections = plan_rejections(&input);
+    assert!(
+        rejections
+            .iter()
+            .any(|reason| reason.contains("spec.sandboxes[assistant].agent.tools.enabled")),
+        "{rejections:?}"
+    );
+}
+
+/// OpenClaw declares no `api` interface.
+#[test]
+fn planning_names_the_authored_interface_setting_the_adapter_does_not_declare() {
+    let mut input = example_with_harness("nvidia.fabric.openclaw");
+    input["spec"]["sandboxes"]["assistant"]["harness"]["settings"] =
+        json!({"interfaces": {"api": {"port": 8642}}});
+    let rejections = plan_rejections(&input);
+    assert!(
+        rejections
+            .iter()
+            .any(|reason| reason
+                .contains("spec.sandboxes[assistant].harness.settings.interfaces.api")),
+        "{rejections:?}"
+    );
+}
+
+#[test]
+fn a_configuration_the_adapter_accepts_plans() {
+    let mut input = example_with_harness("nvidia.fabric.openclaw");
+    input["spec"]["sandboxes"]["assistant"]["agent"]["inference"]["routes"][0]["overrides"] =
+        json!({"model":"test-model", "maxTokens":8192, "temperature":0.2});
+    input["spec"]["sandboxes"]["assistant"]["agent"]["tools"] = json!({"enabled": ["read"]});
+    input["spec"]["sandboxes"]["assistant"]["harness"]["settings"] =
+        json!({"interfaces": {"dashboard": {"enabled": true, "port": 18789}}});
+    assert_eq!(plan_rejections(&input), Vec::<String>::new());
 }
 
 #[test]
 fn null_sampling_extensions_remain_unset_for_adapter_acceptance() {
     let mut input: serde_json::Value =
-        serde_saphyr::from_str(include_str!("../../../examples/openclaw.yaml")).unwrap();
+        serde_saphyr::from_str(include_str!("../../../examples/agents/openclaw.yaml")).unwrap();
     input["spec"]["sandboxes"]["assistant"]["harness"]["kind"] = json!(NO_TUNING);
     input["spec"]["sandboxes"]["assistant"]["agent"]["inference"]["routes"][0]["overrides"] = json!({"model":"test-model", "extensions": {"max_tokens":null,"temperature":null,"top_p":null}});
     let document = nemoclaw_sdk::config::Document::parse(input.to_string().as_bytes()).unwrap();
@@ -886,4 +1018,128 @@ fn null_sampling_extensions_remain_unset_for_adapter_acceptance() {
     for field in ["max_tokens", "temperature", "top_p"] {
         assert!(config["models"]["primary"][field].is_null());
     }
+}
+
+/// Fabric refuses an invalid value before it checks the adapter; planning still
+/// names the field the user wrote.
+#[test]
+fn planning_names_the_authored_field_of_an_invalid_model_value() {
+    let mut input = example_with_harness("nvidia.fabric.openclaw");
+    input["spec"]["sandboxes"]["assistant"]["agent"]["inference"]["routes"][0]["overrides"] =
+        json!({"model":"test-model", "topP": 1.5});
+    let rejections = plan_rejections(&input);
+    assert!(
+        rejections
+            .iter()
+            .any(|reason| reason.starts_with(&format!("{ROUTE}.overrides.topP:"))),
+        "{rejections:?}"
+    );
+}
+
+/// The NOOA example's sandbox, edited by `edit`, assessed against `catalog`:
+/// each check's status and reason.
+fn assess_nooa_example(
+    catalog: &FabricCatalog,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> nemoclaw_sdk::fabric_capabilities::CompatibilityReport {
+    use nemoclaw_sdk::config::Document;
+    use nemoclaw_sdk::fabric_capabilities::{assess_fabric, requirements_for_sandbox};
+    let mut input: serde_json::Value =
+        serde_saphyr::from_str(include_str!("../../../examples/agents/fabric-nooa.yaml")).unwrap();
+    edit(&mut input["spec"]["sandboxes"]["assistant"]);
+    let doc = Document::parse(input.to_string().as_bytes()).unwrap();
+    let requirements = requirements_for_sandbox(&doc, doc.sandbox("assistant").unwrap()).unwrap();
+    assess_fabric(catalog, &requirements)
+}
+
+fn unsupported_reasons(
+    report: &nemoclaw_sdk::fabric_capabilities::CompatibilityReport,
+) -> Vec<&str> {
+    use nemoclaw_sdk::fabric_capabilities::Support;
+    report
+        .checks
+        .iter()
+        .filter(|check| check.status == Support::Unsupported)
+        .map(|check| check.reason.as_str())
+        .collect()
+}
+
+/// A sandbox with a workflow is checked like any other: NOOA's adapter takes
+/// no `max_tokens`, so a route's `maxTokens` fails the plan, naming the route.
+#[test]
+fn planning_rejects_a_field_a_workflow_sandboxs_adapter_refuses() {
+    use nemoclaw_sdk::fabric_capabilities::Support;
+    let catalog = FabricCatalog::bundled();
+    let unchanged = assess_nooa_example(&catalog, |_| {});
+    assert_eq!(
+        unchanged.status,
+        Support::Supported,
+        "{:?}",
+        unchanged.checks
+    );
+    let report = assess_nooa_example(&catalog, |sandbox| {
+        sandbox["agent"]["inference"]["routes"][0]["overrides"]["maxTokens"] = 64.into();
+    });
+    let reasons = unsupported_reasons(&report);
+    assert!(
+        reasons.iter().any(|reason| reason.starts_with(
+            "spec.sandboxes[assistant].agent.inference.routes[primary].overrides.maxTokens:"
+        )),
+        "{reasons:?}"
+    );
+}
+
+/// A workflow target the image doesn't register can't run, so the plan fails
+/// on the field that selects it.
+#[test]
+fn planning_rejects_a_workflow_target_the_image_does_not_register() {
+    let report = assess_nooa_example(&FabricCatalog::bundled(), |sandbox| {
+        sandbox["agent"]["workflow"]["target_id"] = "nvidia.nooa.unregistered".into();
+    });
+    let reasons = unsupported_reasons(&report);
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.starts_with("spec.sandboxes[assistant].agent.workflow.target_id:")),
+        "{reasons:?}"
+    );
+}
+
+/// An image whose catalog records no workflow targets may predate them, so
+/// its workflow is left to Fabric when the agent starts instead of failing.
+#[test]
+fn a_catalog_without_workflow_targets_leaves_the_workflow_unverified() {
+    use nemoclaw_sdk::fabric_capabilities::Support;
+    let mut catalog = FabricCatalog::bundled();
+    catalog.targets.clear();
+    let report = assess_nooa_example(&catalog, |_| {});
+    assert_eq!(report.status, Support::Unknown, "{:?}", report.checks);
+    assert!(
+        report
+            .checks
+            .iter()
+            .any(|check| check.status == Support::Unknown
+                && check
+                    .reason
+                    .starts_with("spec.sandboxes[assistant].agent.workflow.target_id:")),
+        "{:?}",
+        report.checks
+    );
+}
+
+/// Whether a registered target suits the selected adapter is Fabric's rule:
+/// NOOA's target on the bench adapter fails the plan on the target.
+#[test]
+fn fabric_rejects_a_registered_target_of_another_adapter() {
+    let report = assess_nooa_example(&FabricCatalog::bundled(), |sandbox| {
+        sandbox["harness"]["kind"] = "nvidia.fabric.nooa.bench-agent".into();
+    });
+    let reasons = unsupported_reasons(&report);
+    assert!(
+        reasons
+            .iter()
+            .any(|reason| reason.starts_with("spec.sandboxes[assistant].agent.workflow.target_id:")),
+        "{:?}",
+        report.checks
+    );
 }

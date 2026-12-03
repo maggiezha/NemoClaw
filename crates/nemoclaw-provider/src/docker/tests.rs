@@ -18,7 +18,12 @@ fn managed_engine_requires_explicit_local_socket() {
 async fn ssh_connection_is_lazy_and_requires_explicit_remote_capacity() {
     let engine = Engine::connect("ssh://operator@gpu-box:2222").unwrap();
     assert_eq!(engine.endpoint(), "ssh://operator@gpu-box:2222");
-    let error = engine.host_observer.observe(&engine).await.err().unwrap();
+    let error = engine
+        .host_observer
+        .observe(&engine, None)
+        .await
+        .err()
+        .unwrap();
     assert!(error.to_string().contains("remote host capacity"));
 }
 
@@ -48,21 +53,22 @@ fn engine_endpoint_syntax_can_be_validated_without_opening_a_transport() {
     assert!(crate::config::validate_engine_endpoint("tcp://host:2375").is_err());
 }
 
-/// Windows reaches SSH engines; local socket engines exist only on Unix.
-#[test]
+/// A Windows client reaches its local engine's pipe, but that engine runs in a
+/// VM the client can't measure, so capacity checks refuse it.
+#[tokio::test]
 #[cfg(windows)]
-fn windows_reaches_ssh_engines_and_rejects_local_sockets() {
-    let local = "unix:///var/run/docker.sock";
-    crate::config::validate_engine_endpoint(local).unwrap();
-    let error = Engine::connect(local)
+async fn windows_connects_local_engines_and_refuses_to_measure_their_host() {
+    let engine = Engine::connect("npipe:////./pipe/docker_engine").unwrap();
+    let error = engine
+        .host_observer
+        .observe(&engine, None)
+        .await
         .err()
-        .expect("a local socket engine on Windows");
+        .expect("a local engine's host on Windows");
     assert!(
         error
             .to_string()
-            .contains("local container-engine connections are unsupported on this platform"),
+            .contains("capacity requires a local Linux"),
         "{error}"
     );
-    // Connecting opens no transport; requests run ssh.
-    Engine::connect("ssh://operator@gpu-box:2222").unwrap();
 }

@@ -159,6 +159,10 @@ fn export_to_github(tools: &Tools<'_>) -> Result<()> {
 }
 
 /// Run one step with the pinned tools, without inheriting stdin.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each option applies to a different step"
+)]
 fn run_step(
     tools: &Tools<'_>,
     platform: &str,
@@ -167,6 +171,7 @@ fn run_step(
     archive_file: Option<&Path>,
     images: live_images::Source<'_>,
     hcl_cases: Option<&[String]>,
+    executables: Option<&[&str]>,
 ) -> Result<()> {
     let protoc = protoc_command(tools.protobuf);
     let path = tool_path(tools)?;
@@ -176,8 +181,16 @@ fn run_step(
     let without_debug = (std::env::var_os("CI").is_some()
         || std::env::var_os("GITHUB_ACTIONS").is_some())
         && std::env::var_os("CARGO_PROFILE_DEV_DEBUG").is_none();
+    // Cargo's CARGO_BIN_EXE_* names only the executables of a test's own
+    // package, so tests find the fixture executables in the directory this
+    // names: where Cargo puts a build's executables, and where archived runs
+    // unpack them from the lifecycle inputs.
+    let fixtures = std::path::absolute(Path::new("target").join("debug"))?;
     let configure = |command: &mut Command| {
-        command.env("PROTOC", &protoc).env("PATH", &path);
+        command
+            .env("PROTOC", &protoc)
+            .env("PATH", &path)
+            .env("NEMOCLAW_TEST_FIXTURES", &fixtures);
         if without_debug {
             command.env("CARGO_PROFILE_DEV_DEBUG", "0");
         }
@@ -202,6 +215,18 @@ fn run_step(
         Step::LiveImages => return live_images::build(platform),
         Step::LiveKind => unreachable!("live-kind runs asynchronously"),
         Step::Schema | Step::Bundle => {
+            if let (Step::Bundle, Some(executables)) = (step, executables) {
+                // One part of a bundle, which CI compiles on its own runner;
+                // the job that assembles the bundle brings the build tool.
+                let root = Path::new(".");
+                let source = nemoclaw_build::source_version(&nemoclaw_build::source_inputs(root)?);
+                let version = nemoclaw_build::bundle_version(root, &source)?;
+                build(executables, target(platform)?, &version, &configure)?;
+                // The assembly, perhaps in a later attempt of the run, names
+                // the providers with the version compiled into the CLI.
+                std::fs::write(root.join(nemoclaw_build::BUNDLE_VERSION_FILE), &version)?;
+                return Ok(());
+            }
             if step == Step::Bundle {
                 // CI builds the bundle in its own job, without the build step.
                 let mut build = cargo();
@@ -230,7 +255,10 @@ fn run_step(
             ));
         }
         fs::create_dir_all(".build/ci")?;
-        for (layer, filter) in selections {
+        for (layer, (filter, paths)) in selections {
+            if layer == "live" {
+                archive::copy_e2e(&paths)?;
+            }
             let mut command = cargo();
             configure(&mut command);
             for args in step.cargo_args() {
@@ -245,7 +273,20 @@ fn run_step(
         return archive::package_inputs(tools);
     }
     let bundle = std::path::absolute(Path::new("dist").join(platform))?;
+    // Cargo builds a package's executables for its tests only when the package
+    // has integration tests, so build them all before the tests start them.
+    if archive_file.is_none() && (step == Step::Test || Step::BUNDLED.contains(&step)) {
+        let mut build = cargo();
+        configure(&mut build);
+        run(build.args(["build", "--locked", "--workspace", "--all-targets"]))?;
+    }
     for args in step.cargo_args() {
+        let nextest = args.first() == Some(&"nextest");
+        // Nextest does not run doctests, so the unit tests' first partition
+        // runs them and the others leave them out.
+        if step == Step::Test && !nextest && partition.is_some_and(|partition| !first(partition)) {
+            continue;
+        }
         let mut command = match archive_file {
             Some(archive) => archived(step, archive, &configure)?,
             None => {
@@ -255,6 +296,12 @@ fn run_step(
                 command
             }
         };
+        if step == Step::Test
+            && nextest
+            && let Some(partition) = partition
+        {
+            command.args(["--partition", partition]);
+        }
         if Step::BUNDLED.contains(&step) {
             if std::env::var_os("CI").is_none()
                 && std::env::var_os("GITHUB_ACTIONS").is_none()
@@ -290,6 +337,14 @@ fn run_step(
         run(&mut command)?;
     }
     Ok(())
+}
+
+/// Whether a nextest partition, such as `slice:1/2`, is the first of its kind.
+fn first(partition: &str) -> bool {
+    partition
+        .split_once(':')
+        .and_then(|(_, shard)| shard.split_once('/'))
+        .is_some_and(|(index, _)| index == "1")
 }
 
 /// Run a test step's executables from a nextest `archive` against this
@@ -494,6 +549,7 @@ pub(super) async fn run_steps(
     archive_file: Option<&Path>,
     live: LiveInputs<'_>,
     plan: Option<&nemoclaw_build::changes::Plan>,
+    executables: Option<&[&str]>,
 ) -> Result<()> {
     let hcl_cases = live.hcl_cases;
     let images = match (live.images, live.images_commit) {
@@ -559,6 +615,7 @@ pub(super) async fn run_steps(
                     archive_file,
                     images,
                     hcl_cases,
+                    executables,
                 ),
                 Err(error) => Err(error),
             }
@@ -571,6 +628,7 @@ pub(super) async fn run_steps(
                 archive_file,
                 images,
                 None,
+                executables,
             )
         };
         let elapsed = begun.elapsed().as_secs();

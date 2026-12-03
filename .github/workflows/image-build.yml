@@ -53,6 +53,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: ./.github/actions/containerd-store
+        if: inputs.run
       # Image builds copy the remote files versions.json pins, which both
       # platforms download once per pin change.
       - name: Restore and save the verified image sources
@@ -112,7 +114,7 @@ jobs:
         if: inputs.run && inputs.push && steps.packages.outputs.ready == 'true'
         uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
         with:
-          syft-version: v1.55.0
+          syft-version: v1.57.1
       - name: Push the checked images for this commit
         if: inputs.run && inputs.push && steps.packages.outputs.ready == 'true'
         env:
@@ -123,8 +125,8 @@ jobs:
         run: |
           printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           printf 'ollama-proxy\tnc-fabric:ollama-proxy\n' >> .build-image-list
-          # The live suites pull the reference image with the agent and proxy
-          # when a pull request changes no image input; releases don't ship it.
+          # The live suites pull the reference image with the OpenClaw and Hermes
+          # images when a pull request changes no image input; releases don't ship it.
           printf 'dummy\tnc-fabric:dummy\n' >> .build-image-list
           tag="$GITHUB_SHA-${PLATFORM#linux_}"
           {
@@ -147,3 +149,42 @@ jobs:
           echo >> "$GITHUB_STEP_SUMMARY"
           echo "Pushed $(wc -l < .build-image-list) images in $(( $(date +%s) - total )) s." >> "$GITHUB_STEP_SUMMARY"
           docker logout ghcr.io
+  # The llama.cpp runtime image builds beside the agent images, off their
+  # path, and runs its server's and the supervisor's version commands.
+  llama-cpp:
+    name: llama.cpp runtime / ${{ matrix.platform }}
+    if: inputs.run
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux_arm64
+            runner: ubuntu-24.04-arm
+          - platform: linux_amd64
+            runner: ubuntu-24.04
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Require a successful validation plan
+        env:
+          PLAN_RESULT: ${{ inputs.plan }}
+        run: test "$PLAN_RESULT" = success
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The images job saves them.
+      - name: Restore the verified image sources
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .build/downloads
+          key: image-sources-v1-${{ hashFiles('versions.json') }}
+      - name: Fetch the pinned image sources
+        run: cargo images fetch
+      # The classic image store loads the image; the containerd one's BuildKit
+      # rejects rewrite-timestamp with unpack=false.
+      - name: Build the llama.cpp runtime image
+        run: docker buildx bake llama-cpp
+      - name: Run the server's and the supervisor's version commands
+        run: |
+          docker run --rm --entrypoint /app/llama-server nc-prototype-llama-cpp:rust-v1 --version
+          docker run --rm nc-prototype-llama-cpp:rust-v1 --version

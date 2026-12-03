@@ -30,7 +30,7 @@ const QUALIFY_TIMEOUT: Duration = Duration::from_secs(120);
 /// supervisor in [`RUNTIME_SUPERVISOR`]. CI builds a live HCL case's runtime
 /// images from this list, and `changes cases` uses it to select the cases
 /// whose runtime images a change affects.
-pub const RUNTIMES: [&str; 2] = ["ollama", "vllm"];
+pub const RUNTIMES: [&str; 4] = ["ollama", "vllm", "llama-cpp", "nim"];
 /// The directory of the supervisor that every runtime image includes.
 pub const RUNTIME_SUPERVISOR: &str = "image/supervisor";
 
@@ -44,7 +44,14 @@ pub fn runtime_targets(document: &str) -> Result<BTreeSet<&'static str>> {
         .into_iter()
         .flat_map(|services| services.values())
         .filter_map(|service| service["kind"].as_str())
-        .filter_map(|kind| RUNTIMES.into_iter().find(|runtime| *runtime == kind))
+        .filter_map(|kind| {
+            let target = if kind == "llamaCpp" {
+                "llama-cpp"
+            } else {
+                kind
+            };
+            RUNTIMES.into_iter().find(|runtime| *runtime == target)
+        })
         .collect())
 }
 
@@ -52,6 +59,24 @@ fn docker() -> Command {
     let mut command = Command::new("docker");
     command.stdin(Stdio::null());
     command
+}
+
+/// Reject Docker's classic store before an agent build can lose its manifest
+/// digest. Other engines must retain digests, but need not use containerd.
+pub fn check_image_store() -> Result<()> {
+    let bytes = output(
+        docker().args(["info", "--format", "{{json .}}"]),
+        "check the image store; start Docker Desktop or the selected daemon first",
+    )?;
+    let info: Value =
+        serde_json::from_slice(&bytes).map_err(|_| "unreadable Docker engine information")?;
+    if matches!(
+        info["Driver"].as_str(),
+        Some("overlay2" | "aufs" | "devicemapper")
+    ) {
+        return Err("The selected Docker engine uses the classic image store, which does not retain repository digests for local agent builds. Enable the containerd image store and rebuild; see docs/build-deploy/build.md#checking-the-docker-image-store. Existing stores remain separate.".into());
+    }
+    Ok(())
 }
 
 fn output_of(command: &mut Command, what: &str) -> Result<Vec<u8>> {

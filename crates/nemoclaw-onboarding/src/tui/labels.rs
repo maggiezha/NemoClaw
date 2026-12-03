@@ -35,7 +35,8 @@ fn text() -> &'static Text {
 
 /// Map keys for a question ID, most specific first: the ID itself, then with
 /// array indices, sandbox, service, and inference provider names, and a
-/// service's environment variable names replaced by `*`, then also the
+/// service's environment variable and a Route's annotation names replaced by
+/// `*`, then also the
 /// adapter ID.
 fn keys(id: &str) -> [String; 3] {
     let parts = id.split('/').collect::<Vec<_>>();
@@ -50,8 +51,11 @@ fn keys(id: &str) -> [String; 3] {
                 );
             let variable =
                 index > 2 && parts[index - 1] == "environment" && parts[index - 3] == "services";
+            let annotation =
+                index > 1 && parts[index - 1] == "annotations" && parts[index - 2] == "route";
             if named
                 || variable
+                || annotation
                 || (!part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
             {
                 "*"
@@ -85,6 +89,13 @@ pub(super) fn title(question: &JourneyQuestion) -> String {
 
 /// Map text first, then the schema's description.
 pub(super) fn description(question: &JourneyQuestion) -> Option<String> {
+    if keys(question.id())[1] == "/spec/sandboxes/*/image/ref" {
+        return Some(format!(
+            "Immutable image reference, pinned by SHA-256 digest. Required on every gateway target. Build: {}. For a release, use its listed image digest; draft images require registry access: {}.",
+            nemoclaw_sdk::documentation_url(nemoclaw_authoring::BUILD_AGENT_IMAGES),
+            nemoclaw_sdk::documentation_url("docs/get-started/install.md"),
+        ));
+    }
     question_text(question.id())
         .and_then(|text| text.description.clone())
         .or_else(|| question.description().map(str::to_owned))
@@ -105,18 +116,6 @@ pub(super) fn choice(question: &JourneyQuestion, value: &Value) -> String {
                 .flatten()
         })
         .unwrap_or_else(|| display_value(value))
-}
-
-/// A field's title from the map, else one derived from its ID.
-pub(super) fn field_title(id: &str) -> String {
-    question_text(id)
-        .and_then(|text| text.title.clone())
-        .unwrap_or_else(|| readable(id))
-}
-
-/// A field's description from the map.
-pub(super) fn field_description(id: &str) -> Option<String> {
-    question_text(id).and_then(|text| text.description.clone())
 }
 
 /// A field's value as its mapped choice label, else as written.
@@ -304,8 +303,8 @@ mod tests {
         assert_eq!(readable("adapter:x:/base_url"), "Base URL");
         assert_eq!(readable("adapter:x:/cli"), "CLI");
         assert_eq!(
-            readable("/spec/gateway/networkCIDR"),
-            "Gateway: network CIDR"
+            readable("/spec/gateway/target/docker/networkCIDR"),
+            "Docker: network CIDR"
         );
     }
 }

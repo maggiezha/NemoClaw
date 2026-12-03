@@ -3,13 +3,13 @@
 
 # OpenShell SDK Source
 
-Source: NVIDIA/OpenShell, `crates/openshell-sdk`, revision `5d25211b25a8fc887e8d5c606d57d6ab22f1d76c`.
-Upstream: https://github.com/NVIDIA/OpenShell/tree/5d25211b25a8fc887e8d5c606d57d6ab22f1d76c/crates/openshell-sdk
+Source: ai-openshell/openshell (formerly NVIDIA/OpenShell), `crates/openshell-sdk`, revision `152c59d3178039e3fbb4a5595f9fff7216a6be92`.
+Upstream: https://github.com/ai-openshell/openshell/tree/152c59d3178039e3fbb4a5595f9fff7216a6be92/crates/openshell-sdk
 
 The Rust sources, tests, and README are unchanged.
 Upstream copyright headers, the Apache-2.0 license, and third-party notices are retained.
 
-Modifications on 2026-11-05 (refreshed from OpenShell v0.1.7):
+Modifications on 2026-11-24 (refreshed from OpenShell v0.1.10):
 
 - Resolve inherited package and dependency values from the upstream workspace into this standalone manifest.
 - Replace the relative `openshell-core` dependency with the same Git revision and disable its default features so NemoClaw does not compile telemetry support.

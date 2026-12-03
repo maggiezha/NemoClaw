@@ -10,8 +10,8 @@ metadata:
 spec:
   gateway:
     management: managed
-    runtime:
-      provider: docker
+    target:
+      docker: {}
   inferenceProviders:
     nvidia-prod:
       provider: openai
@@ -21,6 +21,9 @@ spec:
         env: NVIDIA_API_KEY
   sandboxes:
     assistant:
+      image:
+        # Replace with the digest of an agent image you built; see docs/build-deploy/build.md#building-agent-images.
+        ref: nc-fabric@sha256:0000000000000000000000000000000000000000000000000000000000000000
       harness:
         kind: nvidia.fabric.openclaw
       agent:

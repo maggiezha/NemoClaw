@@ -85,6 +85,7 @@ pub fn catalog(
                     | "ollama-proxy"
                     | "vllm"
                     | "ollama"
+                    | "llama-cpp"
                     | "supervisor"
                     | "lint"
                     | "unit-tests"
@@ -103,7 +104,7 @@ pub fn catalog(
         .iter()
         .cloned()
         .chain(
-            ["ollama-proxy", "vllm", "ollama"]
+            ["ollama-proxy", "vllm", "ollama", "llama-cpp"]
                 .into_iter()
                 .map(str::to_string),
         )
@@ -122,14 +123,14 @@ fn invalid(reason: &str) -> AssessmentError {
     }
 }
 
-fn hex(value: &str, length: usize) -> bool {
+pub(crate) fn hex(value: &str, length: usize) -> bool {
     value.len() == length
         && value
             .bytes()
             .all(|v| v.is_ascii_digit() || (b'a'..=b'f').contains(&v))
 }
 
-fn digest(value: &str) -> bool {
+pub(crate) fn digest(value: &str) -> bool {
     value
         .strip_prefix("sha256:")
         .is_some_and(|value| hex(value, 64))
@@ -414,7 +415,7 @@ mod tests {
             publication_authorized: false,
             scanner: Some(ScannerEvidence {
                 name: "grype".into(),
-                version: "0.121.0".into(),
+                version: "0.121.3".into(),
                 sha256: "e".repeat(64),
                 configuration_sha256: "f".repeat(64),
             }),
@@ -440,7 +441,14 @@ mod tests {
         assert_eq!(result.agents, ["candidate-only", "hermes"]);
         assert_eq!(
             result.images,
-            ["candidate-only", "hermes", "ollama-proxy", "vllm", "ollama"]
+            [
+                "candidate-only",
+                "hermes",
+                "ollama-proxy",
+                "vllm",
+                "ollama",
+                "llama-cpp"
+            ]
         );
         for changed in [
             {
@@ -679,27 +687,15 @@ mod tests {
             .as_str()
             .unwrap();
         // Release candidates report a blocked result without failing.
-        for (job, id, pass_name, passing) in [
-            (
-                "publish",
-                "gate",
-                "Require a passing release policy",
-                &[0][..],
-            ),
+        for (job, pass_name, passing) in [
+            ("assess", "Require a passing release policy", &[0][..]),
             (
                 "candidate-security",
-                "gate",
                 "Report the result without disclosing findings",
                 &[0, 2],
             ),
         ] {
             let steps = workflow["jobs"][job]["steps"].as_array().unwrap();
-            assert!(
-                steps
-                    .iter()
-                    .any(|v| v["id"] == id && v["uses"] == "./.github/actions/release-assessment"),
-                "{job} must assess through the shared action"
-            );
             let pass = steps.iter().find(|v| v["name"] == pass_name).unwrap()["run"]
                 .as_str()
                 .unwrap();
@@ -760,7 +756,7 @@ mod tests {
         let workflow: Value =
             serde_saphyr::from_str(include_str!("../../../../.github/workflows/release.yml"))
                 .unwrap();
-        let script = workflow["jobs"]["publish"]["steps"]
+        let script = workflow["jobs"]["assess"]["steps"]
             .as_array()
             .unwrap()
             .iter()
@@ -817,11 +813,7 @@ mod tests {
         let workflow: Value =
             serde_saphyr::from_str(include_str!("../../../../.github/workflows/release.yml"))
                 .unwrap();
-        let job = &workflow["jobs"]["publish"];
-        // Anyone who may push a final tag may release: no approval gates it.
-        assert!(job.get("environment").is_none());
-        assert!(!job["if"].as_str().unwrap().contains("vars."));
-        let script = job["steps"]
+        let script = workflow["jobs"]["assess"]["steps"]
             .as_array()
             .unwrap()
             .iter()

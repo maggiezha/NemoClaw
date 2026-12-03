@@ -40,6 +40,11 @@
           "pattern": "^[a-z][a-z0-9-]{0,39}$",
           "type": "string"
         },
+        "instructions": {
+          "additionalProperties": true,
+          "description": "Fabric's instructions section, passed to Fabric unchanged: the agent's system prompt and instruction files. Fabric validates it against the selected adapter.",
+          "type": "object"
+        },
         "integrationRefs": {
           "description": "Unique integration names selected from spec.integrations or this sandbox's integrations. Omission selects no enclosing definitions.",
           "items": {
@@ -55,8 +60,16 @@
           },
           "description": "Named integration definitions attached directly to this agent. Names must not collide with definitions in enclosing scopes.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
+          "type": "object"
+        },
+        "mcp": {
+          "additionalProperties": true,
+          "description": "Fabric's MCP section, passed to Fabric unchanged. NemoClaw grants no network access or credentials for the servers it names.",
           "type": "object"
         },
         "name": {
@@ -64,9 +77,20 @@
           "pattern": "^[a-z][a-z0-9-]{0,39}$",
           "type": "string"
         },
+        "skills": {
+          "additionalProperties": true,
+          "description": "Fabric's skills section, passed to Fabric unchanged, such as directories and duplicates. Paths are absolute sandbox paths.",
+          "type": "object"
+        },
         "tools": {
-          "$ref": "#/$defs/AgentTools",
-          "description": "Explicit native tool identifiers projected into public Fabric configuration. Fabric validates adapter support; this does not change OS-level filesystem permissions."
+          "additionalProperties": true,
+          "description": "Fabric's tools section, passed to Fabric unchanged, such as enabled, blocked, and definitions. Fabric validates tool identifiers against the selected adapter; this does not change OS-level filesystem permissions.",
+          "type": "object"
+        },
+        "workflow": {
+          "additionalProperties": true,
+          "description": "Fabric's workflow section, passed to Fabric unchanged: the registered workflow target the agent runs.",
+          "type": "object"
         }
       },
       "required": [
@@ -88,43 +112,52 @@
       ],
       "type": "object"
     },
-    "AgentExecution": {
-      "additionalProperties": false,
-      "description": "Execution timeout shared by the sandbox; Fabric owns native execution settings.",
-      "minProperties": 1,
-      "properties": {
-        "timeoutSeconds": {
-          "description": "Invocation timeout in seconds passed to Fabric. Readiness has its own deployment deadline.",
-          "format": "uint32",
-          "maximum": 1000000000,
-          "minimum": 1,
-          "type": "integer"
-        }
-      },
-      "type": "object"
-    },
-    "AgentTools": {
-      "additionalProperties": false,
-      "description": "Explicit native tool identifiers forwarded to Fabric.",
-      "properties": {
-        "allow": {
-          "description": "Native tool identifiers. Fabric validates availability and semantics.",
-          "items": {
-            "maxLength": 256,
-            "minLength": 1,
-            "pattern": "^[^\\x00-\\x1f\\x7f]+$",
-            "type": "string"
+    "ApfPolicyAuthority": {
+      "description": "Who registers APF with the gateway as its interceptor and provider-profile source.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "NemoClaw registers APF in a managed Docker gateway's configuration file.",
+          "properties": {
+            "endpoint": {
+              "description": "APF's gRPC origin as the gateway reaches it: `https://HOST[:PORT]`, without a path.",
+              "pattern": "^https://[^/?#@]+$",
+              "type": "string"
+            },
+            "registration": {
+              "const": "managed",
+              "description": "Who registers APF with the gateway: managed means NemoClaw does, external means the gateway's operator does.",
+              "type": "string"
+            },
+            "tls": {
+              "$ref": "#/$defs/InterceptorTls",
+              "description": "The CA certificate that verifies APF; omission uses the gateway's system roots."
+            }
           },
-          "maxItems": 128,
-          "minItems": 1,
-          "type": "array",
-          "uniqueItems": true
+          "required": [
+            "registration",
+            "endpoint"
+          ],
+          "title": "Registered by NemoClaw",
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The gateway's operator registers APF, such as in spec.gateway.config. Required on an external gateway.",
+          "properties": {
+            "registration": {
+              "const": "external",
+              "description": "Who registers APF with the gateway: managed means NemoClaw does, external means the gateway's operator does.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "registration"
+          ],
+          "title": "Registered by the gateway's operator",
+          "type": "object"
         }
-      },
-      "required": [
-        "allow"
-      ],
-      "type": "object"
+      ]
     },
     "ApiAuthStyle": {
       "description": "How an API key is sent.",
@@ -306,6 +339,8 @@
         "ulimits": {
           "additionalProperties": {
             "format": "int64",
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
             "type": "integer"
           },
           "description": "Process limits by Docker limit name. Each value sets both soft and hard limits; -1 means unlimited.",
@@ -360,7 +395,7 @@
     },
     "DedicatedHardware": {
       "additionalProperties": false,
-      "description": "Requirements for one NVIDIA GPU with dedicated memory on Linux AMD64. Declaring requirements does not qualify a model or host.",
+      "description": "Requirements each selected NVIDIA GPU with dedicated memory on Linux AMD64 must meet. Declaring requirements does not qualify a model or host.",
       "properties": {
         "architecture": {
           "const": "amd64",
@@ -382,7 +417,7 @@
           "type": "integer"
         },
         "minGpuMemoryBytes": {
-          "description": "Minimum total dedicated GPU memory in bytes. Host RAM is measured separately.",
+          "description": "Minimum total dedicated memory of each selected GPU in bytes. Host RAM is measured separately.",
           "format": "uint64",
           "maximum": 4398046511104,
           "minimum": 4294967296,
@@ -395,6 +430,65 @@
         "minGpuMemoryBytes",
         "minDriverMajor"
       ],
+      "type": "object"
+    },
+    "DockerTarget": {
+      "additionalProperties": false,
+      "description": "A managed gateway container on a local Docker engine.",
+      "properties": {
+        "engine": {
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "^(unix:///|npipe:////\\./pipe/)"
+            }
+          ],
+          "default": "unix:///var/run/docker.sock",
+          "description": "The local engine's API service, which NemoClaw installs the gateway with and which runs every sandbox: a Unix socket, or on Windows a local engine's named pipe such as `npipe:////./pipe/docker_engine`, in which case the gateway binds `/var/run/docker.sock` in the engine's VM, as it does on macOS for Docker Desktop's, Colima's, Rancher Desktop's, or a Podman machine's socket.",
+          "type": "string",
+          "x-nemoclaw-default-rule": "Omitted or empty selects Docker's default socket."
+        },
+        "imagePullPolicy": {
+          "$ref": "#/$defs/ImagePullPolicy",
+          "description": "Image acquisition before local container creation: IfNotPresent, the default, or Never.",
+          "enum": [
+            "IfNotPresent",
+            "Never"
+          ],
+          "errorMessage": "target.docker.imagePullPolicy accepts IfNotPresent or Never; Always is available on the podman target",
+          "x-nemoclaw-error": "target.docker.imagePullPolicy accepts IfNotPresent or Never; Always is available on the podman target"
+        },
+        "networkCIDR": {
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "/24$"
+            }
+          ],
+          "description": "Canonical private IPv4 /24 of the network the gateway and its sandboxes share.",
+          "type": "string",
+          "x-nemoclaw-default-rule": "Omitted or empty selects 172.30.N.0/24, where N is the first byte of SHA-256(metadata.uid)."
+        },
+        "port": {
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "maximum": 65535,
+              "minimum": 1024
+            }
+          ],
+          "default": 17681,
+          "description": "Loopback TCP port the gateway listens on, from 1024 through 65535. NemoClaw and the OpenShell CLI reach the gateway at `http://127.0.0.1:PORT`.",
+          "type": "integer",
+          "x-nemoclaw-default-rule": "Omitted or zero selects the default."
+        }
+      },
       "type": "object"
     },
     "ExplicitPolicy": {
@@ -431,6 +525,7 @@
           "const": 1,
           "description": "Policy format version; currently 1.",
           "format": "uint32",
+          "maximum": 4294967295,
           "minimum": 0,
           "type": "integer"
         }
@@ -453,6 +548,56 @@
       "required": [
         "explicit"
       ],
+      "type": "object"
+    },
+    "ExposureRoute": {
+      "additionalProperties": false,
+      "description": "The OpenShift Route that publishes a managed gateway.",
+      "properties": {
+        "annotations": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Annotations on the Route, such as `haproxy.router.openshift.io/timeout`. OpenShift checks them; changing them updates the Route in place.",
+          "type": "object"
+        }
+      },
+      "type": "object"
+    },
+    "ExposureService": {
+      "additionalProperties": false,
+      "description": "The Service that publishes a managed cluster gateway.",
+      "properties": {
+        "type": {
+          "description": "`NodePort` listens on the endpoint's port on every node; the port must be in the cluster's node-port range, 30000 through 32767 by default.",
+          "oneOf": [
+            {
+              "const": "NodePort",
+              "description": "A port on every node.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "required": [
+        "type"
+      ],
+      "type": "object"
+    },
+    "ExternalCluster": {
+      "additionalProperties": false,
+      "description": "No settings: each sandbox's image.metadata stands in for an engine NemoClaw could inspect.",
+      "type": "object"
+    },
+    "ExternalEngine": {
+      "additionalProperties": false,
+      "description": "The engine holding an existing gateway's sandbox images.",
+      "properties": {
+        "engine": {
+          "description": "Engine containing the sandbox images, used only for image metadata inspection. Required for deployment planning; omission permits retained-state teardown.",
+          "type": "string"
+        }
+      },
       "type": "object"
     },
     "ExternalOllama": {
@@ -495,6 +640,67 @@
       ],
       "type": "object"
     },
+    "ExternalTarget": {
+      "description": "Where an existing gateway runs its sandboxes: exactly one of docker, podman, kubernetes, and openshift.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A gateway that runs sandboxes on a Docker engine.",
+          "properties": {
+            "docker": {
+              "$ref": "#/$defs/ExternalEngine",
+              "description": "A gateway that runs sandboxes on a Docker engine."
+            }
+          },
+          "required": [
+            "docker"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A gateway that runs sandboxes on a Podman engine.",
+          "properties": {
+            "podman": {
+              "$ref": "#/$defs/ExternalEngine",
+              "description": "A gateway that runs sandboxes on a Podman engine."
+            }
+          },
+          "required": [
+            "podman"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A gateway that runs sandboxes on a Kubernetes cluster.",
+          "properties": {
+            "kubernetes": {
+              "$ref": "#/$defs/ExternalCluster",
+              "description": "A gateway that runs sandboxes on a Kubernetes cluster."
+            }
+          },
+          "required": [
+            "kubernetes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A gateway that runs sandboxes on an OpenShift cluster.",
+          "properties": {
+            "openshift": {
+              "$ref": "#/$defs/ExternalCluster",
+              "description": "A gateway that runs sandboxes on an OpenShift cluster."
+            }
+          },
+          "required": [
+            "openshift"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "File": {
       "additionalProperties": false,
       "description": "One immutable file in a model snapshot.",
@@ -512,6 +718,7 @@
         "size": {
           "description": "Expected file length in bytes; zero is rejected.",
           "format": "uint64",
+          "maximum": 18446744073709551615,
           "minimum": 1,
           "type": "integer"
         }
@@ -529,6 +736,7 @@
       "properties": {
         "env": {
           "description": "Uppercase name of the caller environment variable that holds the local file path. NEMOCLAW_KUBERNETES_STATE and the NEMOCLAW_MANAGED_K8S_, HELM_, KUBE_, and KUBERNETES_SERVICE_ prefixes are reserved for runtime controls.",
+          "errorMessage": "file reference must name a valid environment variable that does not shadow managed Kubernetes runtime controls",
           "not": {
             "anyOf": [
               {
@@ -540,6 +748,7 @@
             ]
           },
           "pattern": "^[A-Z_][A-Z0-9_]{0,127}$",
+          "patternErrorMessage": "file reference must name a valid environment variable that does not shadow managed Kubernetes runtime controls",
           "type": "string",
           "x-nemoclaw-error": "file reference must name a valid environment variable that does not shadow managed Kubernetes runtime controls"
         }
@@ -550,86 +759,11 @@
       "type": "object"
     },
     "Gateway": {
-      "description": "Install a local or explicitly configured Kubernetes gateway, or connect to an existing gateway.",
+      "description": "Install a gateway on a local engine or an existing cluster, or connect to an existing gateway.",
       "oneOf": [
         {
           "additionalProperties": false,
-          "allOf": [
-            {
-              "if": {
-                "properties": {
-                  "runtime": {
-                    "properties": {
-                      "provider": {
-                        "const": "podman"
-                      }
-                    },
-                    "required": [
-                      "provider"
-                    ]
-                  }
-                },
-                "required": [
-                  "runtime"
-                ]
-              },
-              "then": {
-                "properties": {
-                  "engine": {
-                    "minLength": 1
-                  }
-                },
-                "required": [
-                  "engine"
-                ],
-                "x-nemoclaw-error": "Podman requires spec.gateway.engine to name its local API service socket."
-              }
-            }
-          ],
-          "description": "A gateway installed and managed by this deployment. The SDK pins its image.\nManaged Podman targets local rootless Linux; rootful, remote, and other platforms are unqualified.",
-          "else": {
-            "properties": {
-              "endpoint": {
-                "anyOf": [
-                  {
-                    "const": ""
-                  },
-                  {
-                    "pattern": "^http://127\\.0\\.0\\.1:[0-9]+/?$"
-                  }
-                ],
-                "default": "http://127.0.0.1:17681"
-              },
-              "engine": {
-                "anyOf": [
-                  {
-                    "const": ""
-                  },
-                  {
-                    "pattern": "^unix:///"
-                  }
-                ],
-                "default": "unix:///var/run/docker.sock"
-              },
-              "networkCIDR": {
-                "anyOf": [
-                  {
-                    "const": ""
-                  },
-                  {
-                    "pattern": "/24$"
-                  }
-                ],
-                "x-nemoclaw-default-rule": "Omitted or empty selects 172.30.N.0/24, where N is the first byte of SHA-256(metadata.uid)."
-              }
-            },
-            "required": []
-          },
-          "if": {
-            "required": [
-              "kubernetes"
-            ]
-          },
+          "description": "A gateway installed and managed by this deployment. The SDK pins its image.",
           "properties": {
             "config": {
               "additionalProperties": {
@@ -645,84 +779,29 @@
                   }
                 ]
               },
-              "description": "OpenShell gateway settings in the OpenShell Helm chart's gatewayConfig format: each key names a TOML table, such as openshell.drivers.docker, and holds its fields; nested maps are inline tables, and a list of maps is an array of tables. Docker and Podman gateways write it into the configuration file of each new gateway container, so a change replaces the container and keeps its data; Kubernetes passes it to the chart's gatewayConfig. OpenShell validates the settings; keys NemoClaw manages are rejected. Must not contain secrets.",
+              "description": "OpenShell gateway settings in the OpenShell Helm chart's gatewayConfig format: each key names a TOML table, such as openshell.drivers.docker, and holds its fields; nested maps are inline tables, and a list of maps is an array of tables. Docker and Podman gateways write it into the configuration file of each new gateway container, so a change replaces the container and keeps its data; Kubernetes and OpenShift pass it to the chart's gatewayConfig. OpenShell validates the settings; keys NemoClaw manages are rejected. Must not contain secrets.",
               "type": [
                 "object",
                 "null"
               ]
-            },
-            "endpoint": {
-              "default": "http://127.0.0.1:17681",
-              "description": "Local engine gateways use an HTTP origin with an unprivileged loopback port. Kubernetes requires `https://127.0.0.1:PORT` with an explicit nonzero port and no trailing slash; providers forward free local ports of their own to the owned gateway, so this port is not bound.",
-              "type": "string",
-              "x-nemoclaw-default-rule": "Without kubernetes, omitted or empty selects the local HTTP endpoint. Kubernetes requires an explicit HTTPS loopback endpoint and port."
-            },
-            "engine": {
-              "default": "unix:///var/run/docker.sock",
-              "description": "Managed local gateway Unix engine socket; Podman requires its API service socket. Excluded by kubernetes.",
-              "type": "string",
-              "x-nemoclaw-default-rule": "With runtime.provider docker, omitted or empty selects Docker's default socket. Podman requires its API service socket. Excluded by kubernetes."
-            },
-            "imagePullPolicy": {
-              "$ref": "#/$defs/ImagePullPolicy",
-              "description": "Image acquisition before local container creation. Docker accepts IfNotPresent (the default) or Never; Podman also accepts Always before creation or restart. Excluded by kubernetes."
-            },
-            "kubernetes": {
-              "$ref": "#/$defs/ManagedKubernetes",
-              "description": "Explicit Kubernetes provisioning target. Excludes local engine, imagePullPolicy, and networkCIDR settings and requires Kubernetes sandboxes without managed inference services."
             },
             "management": {
               "const": "managed",
               "description": "Whether this deployment manages the gateway.",
               "type": "string"
             },
-            "networkCIDR": {
-              "description": "Canonical private IPv4 /24 for a managed local gateway. Excluded by kubernetes.",
-              "type": "string",
-              "x-nemoclaw-default-rule": "Without kubernetes, omitted or empty selects 172.30.N.0/24, where N is the first byte of SHA-256(metadata.uid). Excluded by kubernetes."
+            "policyAuthority": {
+              "$ref": "#/$defs/PolicyAuthority",
+              "description": "Who authors sandbox policy on this gateway; omission means NemoClaw does."
             },
-            "runtime": {
-              "$ref": "#/$defs/Runtime",
-              "description": "Compute driver the gateway runs every sandbox with; omission selects Docker."
+            "target": {
+              "$ref": "#/$defs/ManagedTarget",
+              "description": "Where NemoClaw installs the gateway, which also selects the compute driver it runs every sandbox with. Omission selects Docker with its defaults."
             }
           },
           "required": [
             "management"
           ],
-          "then": {
-            "allOf": [
-              {
-                "not": {
-                  "anyOf": [
-                    {
-                      "required": [
-                        "engine"
-                      ]
-                    },
-                    {
-                      "required": [
-                        "imagePullPolicy"
-                      ]
-                    },
-                    {
-                      "required": [
-                        "networkCIDR"
-                      ]
-                    }
-                  ]
-                }
-              }
-            ],
-            "properties": {
-              "endpoint": {
-                "pattern": "^https://127\\.0\\.0\\.1:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$"
-              }
-            },
-            "required": [
-              "endpoint"
-            ],
-            "x-nemoclaw-error": "managed Kubernetes requires an explicit HTTPS 127.0.0.1 endpoint with a nonzero port and excludes local engine settings"
-          },
           "title": "Managed gateway",
           "type": "object"
         },
@@ -749,18 +828,22 @@
               "pattern": "^https?://",
               "type": "string"
             },
-            "engine": {
-              "description": "Engine containing Docker or Podman sandbox images, used only for image metadata inspection. Required for their deployment planning; omission permits retained-state teardown. Kubernetes and OpenShift use image.metadata instead.",
-              "type": "string"
-            },
             "management": {
               "const": "external",
               "description": "Whether this deployment manages the gateway.",
               "type": "string"
             },
-            "runtime": {
-              "$ref": "#/$defs/Runtime",
-              "description": "Compute driver the existing gateway runs; omission selects Docker. Planning checks it against the driver the gateway reports."
+            "oidc": {
+              "$ref": "#/$defs/GatewayOidc",
+              "description": "Login settings for the bundled OpenShell CLI. OpenShell owns login and token renewal; deployment operations still use credential.env. The client secret, when needed, comes from OPENSHELL_OIDC_CLIENT_SECRET in the CLI process environment."
+            },
+            "policyAuthority": {
+              "$ref": "#/$defs/PolicyAuthority",
+              "description": "Who authors sandbox policy on this gateway; omission means NemoClaw does."
+            },
+            "target": {
+              "$ref": "#/$defs/ExternalTarget",
+              "description": "Where the existing gateway runs its sandboxes; omission selects Docker. Planning checks it against the compute driver the gateway reports."
             },
             "tls": {
               "$ref": "#/$defs/TLS",
@@ -783,6 +866,11 @@
                   "required": [
                     "tls"
                   ]
+                },
+                {
+                  "required": [
+                    "oidc"
+                  ]
                 }
               ]
             }
@@ -791,6 +879,126 @@
           "type": "object"
         }
       ]
+    },
+    "GatewayOidc": {
+      "additionalProperties": false,
+      "description": "OIDC login for the bundled OpenShell CLI, without credentials.",
+      "properties": {
+        "audience": {
+          "description": "API audience requested at login; omission uses the client ID.",
+          "maxLength": 253,
+          "minLength": 1,
+          "type": "string"
+        },
+        "clientId": {
+          "description": "Identity-provider client registered for browser, device-code, or client-credentials login.",
+          "maxLength": 253,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x20\\x7f]+$",
+          "type": "string"
+        },
+        "issuer": {
+          "description": "HTTPS issuer URL, including its realm path when required.",
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        },
+        "scopes": {
+          "description": "Space-separated OAuth scopes requested at login.",
+          "maxLength": 2048,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "issuer",
+        "clientId"
+      ],
+      "type": "object"
+    },
+    "GatewayResourceList": {
+      "additionalProperties": false,
+      "description": "Quantities of CPU and memory.",
+      "errorMessage": "resources requests and limits take only cpu and memory",
+      "properties": {
+        "cpu": {
+          "description": "CPU in cores with up to three decimals, such as \"1\" or \"0.5\", or in millicores, such as 250m. Quote cores: YAML reads an unquoted 1 or 0.5 as a number.",
+          "errorMessage": "resources cpu must be a quoted number of cores with up to three decimals, such as \"1\" or \"0.5\", or millicores, such as 250m",
+          "pattern": "^(?:[0-9]{1,6}(?:\\.[0-9]{1,3})?|[1-9][0-9]{0,8}m)$",
+          "patternErrorMessage": "resources cpu must be a quoted number of cores with up to three decimals, such as \"1\" or \"0.5\", or millicores, such as 250m",
+          "type": "string",
+          "x-nemoclaw-error": "resources cpu must be a quoted number of cores with up to three decimals, such as \"1\" or \"0.5\", or millicores, such as 250m"
+        },
+        "memory": {
+          "description": "Memory in whole mebibytes or gibibytes, such as 512Mi or 2Gi. Kubernetes reads a lowercase m as thousandths of a byte.",
+          "errorMessage": "resources memory must be a whole number of Mi or Gi, such as 512Mi or 2Gi",
+          "pattern": "^[1-9][0-9]{0,8}(?:Mi|Gi)$",
+          "patternErrorMessage": "resources memory must be a whole number of Mi or Gi, such as 512Mi or 2Gi",
+          "type": "string",
+          "x-nemoclaw-error": "resources memory must be a whole number of Mi or Gi, such as 512Mi or 2Gi"
+        }
+      },
+      "type": "object",
+      "x-nemoclaw-error": "resources requests and limits take only cpu and memory"
+    },
+    "GatewayResources": {
+      "additionalProperties": false,
+      "description": "A Kubernetes container's CPU and memory requests and limits.",
+      "properties": {
+        "limits": {
+          "$ref": "#/$defs/GatewayResourceList",
+          "description": "The most the gateway may use: Kubernetes throttles its CPU at the CPU limit, and restarts it after it exceeds the memory limit."
+        },
+        "requests": {
+          "$ref": "#/$defs/GatewayResourceList",
+          "description": "What the scheduler reserves for the gateway on its node. Each request must not exceed its limit."
+        }
+      },
+      "type": "object"
+    },
+    "GgufModel": {
+      "additionalProperties": false,
+      "description": "Exact immutable public artifact, independently hashed before serving.",
+      "properties": {
+        "file": {
+          "description": "Relative .gguf path at that commit; traversal, backslashes and reserved metadata paths are rejected.",
+          "maxLength": 512,
+          "minLength": 6,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._/-]*\\.gguf$",
+          "type": "string"
+        },
+        "repository": {
+          "description": "Public Hugging Face owner/repository containing the GGUF.",
+          "maxLength": 200,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]*/[a-zA-Z0-9][a-zA-Z0-9._-]*$",
+          "type": "string"
+        },
+        "revision": {
+          "description": "Exact lowercase 40-character repository commit; branches and tags are rejected.",
+          "pattern": "^[a-f0-9]{40}$",
+          "type": "string"
+        },
+        "sha256": {
+          "description": "Lowercase SHA-256 of the complete GGUF, checked on acquisition; warm starts observe verified size and modification time.",
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "sizeBytes": {
+          "description": "Exact nonzero GGUF byte length, used to bound acquisition and disk requirements.",
+          "format": "uint64",
+          "maximum": 1099511627776,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "repository",
+        "revision",
+        "file",
+        "sha256",
+        "sizeBytes"
+      ],
+      "type": "object"
     },
     "Grant": {
       "additionalProperties": false,
@@ -847,14 +1055,15 @@
       "additionalProperties": false,
       "description": "One harness runtime configuration. Every sandbox runs its own instance for its configured agent.",
       "properties": {
-        "config": {
+        "discovery": {
           "additionalProperties": true,
-          "description": "Public Fabric configuration. Deployment-owned identities and model connections cannot be overridden.",
+          "description": "Fabric's discovery section, passed to Fabric unchanged: additional descriptor discovery paths in the sandbox.",
           "type": "object"
         },
-        "execution": {
-          "$ref": "#/$defs/AgentExecution",
-          "description": "Public Fabric runtime execution settings."
+        "environment": {
+          "additionalProperties": true,
+          "description": "Fabric's environment section, passed to Fabric unchanged. The deployment sets provider to local and workspace to /sandbox/workspace; a different authored value fails.",
+          "type": "object"
         },
         "kind": {
           "description": "Fabric harness implementation for the sandbox agent.",
@@ -862,9 +1071,24 @@
           "pattern": "\\S",
           "type": "string"
         },
+        "relay": {
+          "additionalProperties": true,
+          "description": "Fabric's relay section, passed to Fabric unchanged, such as Relay plugins. Relay validates and activates them.",
+          "type": "object"
+        },
+        "runtime": {
+          "additionalProperties": true,
+          "description": "Fabric's runtime section, passed to Fabric unchanged, such as timeout_seconds and max_turns. The deployment sets artifacts and, where both the CLI's Fabric catalog and the image's adapter accept it, keep_state; a different authored value fails.",
+          "type": "object"
+        },
         "settings": {
           "additionalProperties": true,
           "description": "Opaque native settings validated by the selected Fabric adapter.",
+          "type": "object"
+        },
+        "telemetry": {
+          "additionalProperties": true,
+          "description": "Fabric's telemetry section, passed to Fabric unchanged, such as providers.relay. NemoClaw grants no network access for its exporters.",
           "type": "object"
         }
       },
@@ -882,20 +1106,17 @@
           "description": "Environment reference to the absolute path of a local OCI metadata bundle for `ref`; required for Kubernetes and OpenShift, where no local engine can be inspected. Destroy does not read it. Its index, manifest, configuration, and Fabric catalog are verified against `ref` before use. The bundle holds no image layers or credentials. Docker and Podman inspect their engine instead."
         },
         "ref": {
-          "anyOf": [
-            {
-              "const": ""
-            },
-            {
-              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$"
-            }
-          ],
-          "description": "Immutable image reference. Kubernetes and OpenShift require an explicit nonempty reference. For other drivers, omitted or empty selects the generic SDK agent image pin; verify that it contains the selected Fabric adapter.",
+          "description": "Immutable image reference, pinned by SHA-256 digest. Required on every gateway target. Use the selected release's image digest or build from the same source revision. Onboarding links the matching image build and registry-access guides.",
+          "errorMessage": "image.ref must name an agent image pinned by a SHA-256 digest; use the selected release's image digest or build an image from the same source revision, following docs/build-deploy/build.md#building-agent-images in that source (onboarding links the matching guide)",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$",
+          "patternErrorMessage": "image.ref must name an agent image pinned by a SHA-256 digest; use the selected release's image digest or build an image from the same source revision, following docs/build-deploy/build.md#building-agent-images in that source (onboarding links the matching guide)",
           "type": "string",
-          "x-nemoclaw-default-rule": "Kubernetes and OpenShift require an explicit immutable image reference. For other drivers, omitted or empty selects the generic SDK agent image pin; verify that it contains the selected Fabric adapter.",
-          "x-nemoclaw-required": "For Kubernetes sandboxes"
+          "x-nemoclaw-error": "image.ref must name an agent image pinned by a SHA-256 digest; use the selected release's image digest or build an image from the same source revision, following docs/build-deploy/build.md#building-agent-images in that source (onboarding links the matching guide)"
         }
       },
+      "required": [
+        "ref"
+      ],
       "type": "object"
     },
     "ImagePullPolicy": {
@@ -1279,8 +1500,10 @@
               "description": "Supported search service."
             },
             "sandboxEnv": {
-              "description": "Variable name the sandbox sees for the key, such as BRAVE_SEARCH_API_KEY for Hermes's Brave plugin. Defaults to the credential's variable.",
+              "description": "Variable name the sandbox sees for the key, such as BRAVE_SEARCH_API_KEY for Hermes's Brave plugin. Defaults to the provider's own, BRAVE_API_KEY or TAVILY_API_KEY.",
+              "errorMessage": "web search sandboxEnv must be an environment variable name",
               "pattern": "^[A-Z_][A-Z0-9_]{0,127}$",
+              "patternErrorMessage": "web search sandboxEnv must be an environment variable name",
               "type": "string",
               "x-nemoclaw-error": "web search sandboxEnv must be an environment variable name"
             }
@@ -1304,9 +1527,13 @@
               "$ref": "#/$defs/SecretRef",
               "description": "Host environment reference holding the API key."
             },
-            "endpoint": {
-              "description": "The API's HTTPS URL.",
-              "type": "string"
+            "endpoints": {
+              "description": "The API's HTTPS URLs. One key reaches each URL's host, port and path subtree.",
+              "items": {
+                "type": "string"
+              },
+              "minItems": 1,
+              "type": "array"
             },
             "headerName": {
               "description": "The header that carries the key. Defaults to Authorization for bearer; required for header.",
@@ -1316,16 +1543,38 @@
               "const": "api",
               "description": "Integration implementation selected by this definition.",
               "type": "string"
+            },
+            "sandboxEnv": {
+              "description": "Variable name the sandbox sees for the key, such as NVIDIA_API_KEY for tools that read it. Defaults to `NEMOCLAW_API_<registration>_KEY`.",
+              "errorMessage": "api sandboxEnv must be an environment variable name",
+              "pattern": "^[A-Z_][A-Z0-9_]{0,127}$",
+              "patternErrorMessage": "api sandboxEnv must be an environment variable name",
+              "type": "string",
+              "x-nemoclaw-error": "api sandboxEnv must be an environment variable name"
             }
           },
           "required": [
             "kind",
-            "endpoint",
+            "endpoints",
             "credential"
           ],
           "type": "object"
         }
       ]
+    },
+    "InterceptorTls": {
+      "additionalProperties": false,
+      "description": "TLS file reference for a service the gateway dials.",
+      "properties": {
+        "ca": {
+          "$ref": "#/$defs/FileRef",
+          "description": "Environment variable whose value names the local CA certificate file. NemoClaw copies the certificate into the gateway's storage."
+        }
+      },
+      "required": [
+        "ca"
+      ],
+      "type": "object"
     },
     "KubernetesAuthentication": {
       "additionalProperties": false,
@@ -1364,13 +1613,15 @@
           }
         }
       ],
-      "description": "Authentication provisioned for a managed Kubernetes gateway.",
+      "description": "Authentication provisioned for a managed cluster gateway.",
       "properties": {
         "caConfigMap": {
           "description": "Existing ConfigMap in this deployment's namespace whose `ca.crt` verifies the issuer's TLS certificate; omit for a publicly trusted issuer.",
+          "errorMessage": "caConfigMap must be a Kubernetes ConfigMap name",
           "maxLength": 253,
           "minLength": 1,
           "pattern": "^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$",
+          "patternErrorMessage": "caConfigMap must be a Kubernetes ConfigMap name",
           "type": "string",
           "x-nemoclaw-error": "caConfigMap must be a Kubernetes ConfigMap name"
         },
@@ -1394,6 +1645,7 @@
           "description": "Environment reference holding the bearer token NemoClaw sends to the gateway. Required for `oidc`; your identity provider's tooling obtains and refreshes it.",
           "properties": {
             "env": {
+              "errorMessage": "token environment reference must not shadow process, trust, proxy, or cluster controls",
               "not": {
                 "anyOf": [
                   {
@@ -1442,6 +1694,91 @@
       ],
       "type": "object"
     },
+    "KubernetesExpose": {
+      "additionalProperties": false,
+      "description": "Publication of a managed Kubernetes gateway's endpoint through the chart's Service.",
+      "errorMessage": "a kubernetes target's expose takes endpoint and service; only the openshift target publishes the gateway through a route",
+      "properties": {
+        "endpoint": {
+          "description": "The address clients outside the cluster dial: `https://HOST:PORT`, with a lowercase DNS name or IPv4 address and an explicit nonzero port, and no path. The gateway certificate names its host.",
+          "errorMessage": "expose.endpoint must be https://HOST:PORT with a lowercase DNS name or IPv4 address, a nonzero port, and no path",
+          "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+          "patternErrorMessage": "expose.endpoint must be https://HOST:PORT with a lowercase DNS name or IPv4 address, a nonzero port, and no path",
+          "type": "string",
+          "x-nemoclaw-error": "expose.endpoint must be https://HOST:PORT with a lowercase DNS name or IPv4 address, a nonzero port, and no path"
+        },
+        "service": {
+          "$ref": "#/$defs/ExposureService",
+          "description": "The gateway chart's own Service, which publishes the endpoint's port and forwards it to the gateway pod. TLS and client certificates pass through to the gateway unchanged."
+        }
+      },
+      "required": [
+        "endpoint",
+        "service"
+      ],
+      "type": "object",
+      "x-nemoclaw-error": "a kubernetes target's expose takes endpoint and service; only the openshift target publishes the gateway through a route"
+    },
+    "LlamaCppServing": {
+      "additionalProperties": false,
+      "description": "Explicit context and batching; full CUDA offload, one slot and f16 KV are fixed.",
+      "properties": {
+        "batchTokens": {
+          "description": "Maximum logical prompt batch size; omission selects 2048.",
+          "format": "uint64",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "contextTokens": {
+          "description": "Context tokens for the single slot, from 8192 through 131072; actual fit needs qualification.",
+          "format": "uint64",
+          "maximum": 131072,
+          "minimum": 8192,
+          "type": "integer"
+        },
+        "microBatchTokens": {
+          "description": "Physical prompt microbatch, no larger than batchTokens; omission selects 512.",
+          "format": "uint64",
+          "maximum": 4096,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "modelName": {
+          "description": "Nonempty model alias advertised in inventory; the agent route must name it.",
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$",
+          "type": "string"
+        },
+        "port": {
+          "description": "Published inference port, from 1024 through 65535.",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 1024,
+          "type": "integer"
+        },
+        "reasoningStrength": {
+          "description": "Optional low, medium or high reasoning_strength argument passed to the embedded Jinja template.",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "startupTimeoutSeconds": {
+          "description": "Seconds allowed for health and model inventory after launch; omission selects 1800.",
+          "format": "uint64",
+          "maximum": 3600,
+          "minimum": 60,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "ManagedKubernetes": {
       "additionalProperties": false,
       "dependentRequired": {
@@ -1455,7 +1792,7 @@
           "context"
         ]
       },
-      "description": "Existing-cluster target for a managed development gateway: an explicit kubeconfig and context, or, with both omitted, the service account of the pod that runs NemoClaw. The SDK does not create a cluster or select an ambient context. Agent Sandbox and a default StorageClass are platform prerequisites that the SDK does not check. `runtime.provider: openshift` selects the OpenShift profile.",
+      "description": "An existing cluster for a managed gateway, reached with an explicit kubeconfig and context or, with both omitted, the service account of the pod that runs NemoClaw. The SDK does not create a cluster or select an ambient context. Agent Sandbox, and a default StorageClass unless dataStorageClass names another, are platform prerequisites that the SDK does not check. Without expose, NemoClaw reaches the gateway through a port forward on a free local port for each command, so the document names no port.",
       "properties": {
         "authentication": {
           "$ref": "#/$defs/KubernetesAuthentication",
@@ -1468,8 +1805,19 @@
           "pattern": "^[^\\x00-\\x20\\x7f]+$",
           "type": "string"
         },
+        "dataStorageClass": {
+          "description": "StorageClass of the gateway's data volume, which holds its SQLite database; omit to use the cluster's default StorageClass. Use a block-backed class: SQLite runs in write-ahead-log mode, which NFS and other network filesystems do not support. The SDK does not check that the class exists: with a missing class, the volume's claim stays pending and apply fails when Helm's wait times out. Fixed after the first plan, because the claim keeps the class it was created with.",
+          "errorMessage": "dataStorageClass must be a Kubernetes StorageClass name",
+          "maxLength": 253,
+          "minLength": 1,
+          "pattern": "^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$",
+          "patternErrorMessage": "dataStorageClass must be a Kubernetes StorageClass name",
+          "type": "string",
+          "x-nemoclaw-error": "dataStorageClass must be a Kubernetes StorageClass name"
+        },
         "environment": {
           "description": "Caller environment variables that the kubeconfig's exec credential plugin needs, such as `AWS_PROFILE` for an EKS cluster. Requires kubeconfig. Cluster operations receive only platform variables and these; they are resolved like credential references and never written to configuration or state.",
+          "errorMessage": "Kubernetes environment names must be unique variable names that do not shadow process, trust, proxy, or cluster controls",
           "items": {
             "not": {
               "anyOf": [
@@ -1527,24 +1875,16 @@
           "uniqueItems": true,
           "x-nemoclaw-error": "Kubernetes environment names must be unique variable names that do not shadow process, trust, proxy, or cluster controls"
         },
-        "imagePullSecrets": {
-          "description": "Names of caller-managed registry Secrets in this deployment's namespace, used by gateway/helper and sandbox pods. Values stay in Kubernetes; NemoClaw does not create, read, rotate, or remove these Secrets. Provision them in the namespace before the first apply, or after the SDK creates it, before its pods need to pull images.",
-          "items": {
-            "maxLength": 253,
-            "minLength": 1,
-            "pattern": "^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$",
-            "type": "string"
-          },
-          "maxItems": 32,
-          "type": "array",
-          "uniqueItems": true,
-          "x-nemoclaw-error": "image pull Secret references must be unique Kubernetes Secret names"
+        "expose": {
+          "$ref": "#/$defs/KubernetesExpose",
+          "description": "How clients outside the cluster reach the gateway: the endpoint they dial, and the Service or Route that publishes it. The gateway certificate names the endpoint's host. NemoClaw's own commands still forward a free local port to the gateway pod. The endpoint, whether a Service or a Route publishes the gateway, and the Service's type are fixed after the first plan."
         },
         "kubeconfig": {
           "$ref": "#/$defs/FileRef",
           "description": "Environment reference whose value is the local kubeconfig file path. Requires context; omit both to use the pod's service account. The file and its credentials remain outside configuration and exported state. Process, loader, trust, proxy, cluster, Python, Helm, OpenTofu, and SDK control variable names are reserved.",
           "properties": {
             "env": {
+              "errorMessage": "kubeconfig environment reference must not shadow process, trust, proxy, or cluster controls",
               "not": {
                 "anyOf": [
                   {
@@ -1593,6 +1933,10 @@
           "minLength": 1,
           "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
           "type": "string"
+        },
+        "resources": {
+          "$ref": "#/$defs/GatewayResources",
+          "description": "CPU and memory for the gateway container, which the chart's resources take as written. Omitted, the gateway requests 250m CPU and 256Mi and is limited to 1 CPU and 2Gi, which fit 256 sandboxes. Set, it replaces all four, and a quantity it leaves out takes Kubernetes' default: a namespace LimitRange's, or for a request, its limit. A change restarts the gateway, and its sandboxes keep running."
         }
       },
       "required": [
@@ -1600,6 +1944,233 @@
         "authentication"
       ],
       "type": "object"
+    },
+    "ManagedOpenShift": {
+      "additionalProperties": false,
+      "dependentRequired": {
+        "context": [
+          "kubeconfig"
+        ],
+        "environment": [
+          "kubeconfig"
+        ],
+        "kubeconfig": [
+          "context"
+        ]
+      },
+      "description": "An existing OpenShift cluster for a managed gateway, with the fields of a kubernetes target. The namespace assigns the gateway's user and group IDs, and expose may also take a Route.",
+      "properties": {
+        "authentication": {
+          "$ref": "#/$defs/KubernetesAuthentication",
+          "description": "How the managed gateway authenticates users: a generated development issuer, or an existing OIDC issuer."
+        },
+        "context": {
+          "description": "Exact kubeconfig context used for every cluster operation. Requires kubeconfig.",
+          "maxLength": 253,
+          "minLength": 1,
+          "pattern": "^[^\\x00-\\x20\\x7f]+$",
+          "type": "string"
+        },
+        "dataStorageClass": {
+          "description": "StorageClass of the gateway's data volume, which holds its SQLite database; omit to use the cluster's default StorageClass. Use a block-backed class: SQLite runs in write-ahead-log mode, which NFS and other network filesystems do not support. The SDK does not check that the class exists: with a missing class, the volume's claim stays pending and apply fails when Helm's wait times out. Fixed after the first plan, because the claim keeps the class it was created with.",
+          "errorMessage": "dataStorageClass must be a Kubernetes StorageClass name",
+          "maxLength": 253,
+          "minLength": 1,
+          "pattern": "^[a-z0-9](?:[-a-z0-9]*[a-z0-9])?(?:\\.[a-z0-9](?:[-a-z0-9]*[a-z0-9])?)*$",
+          "patternErrorMessage": "dataStorageClass must be a Kubernetes StorageClass name",
+          "type": "string",
+          "x-nemoclaw-error": "dataStorageClass must be a Kubernetes StorageClass name"
+        },
+        "environment": {
+          "description": "Caller environment variables that the kubeconfig's exec credential plugin needs, such as `AWS_PROFILE` for an EKS cluster. Requires kubeconfig. Cluster operations receive only platform variables and these; they are resolved like credential references and never written to configuration or state.",
+          "errorMessage": "Kubernetes environment names must be unique variable names that do not shadow process, trust, proxy, or cluster controls",
+          "items": {
+            "not": {
+              "anyOf": [
+                {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "PATH",
+                        "HOME",
+                        "USERPROFILE",
+                        "KUBECONFIG",
+                        "TMPDIR",
+                        "TMP",
+                        "TEMP",
+                        "SYSTEMROOT",
+                        "COMSPEC",
+                        "PATHEXT",
+                        "SHELL",
+                        "ENV",
+                        "BASH_ENV",
+                        "IFS",
+                        "CDPATH",
+                        "SSL_CERT_FILE",
+                        "SSL_CERT_DIR",
+                        "REQUESTS_CA_BUNDLE",
+                        "CURL_CA_BUNDLE",
+                        "HTTP_PROXY",
+                        "HTTPS_PROXY",
+                        "ALL_PROXY",
+                        "NO_PROXY",
+                        "KUBERNETES_MASTER",
+                        "KUBERNETES_SERVICE_HOST",
+                        "KUBERNETES_SERVICE_PORT",
+                        "KUBERNETES_SERVICE_PORT_HTTPS"
+                      ]
+                    },
+                    {
+                      "pattern": "^(?:PYTHON|HELM|LD_|DYLD_|TF_|TOFU_|PLUGIN_|NEMOCLAW_INTERNAL_)"
+                    }
+                  ]
+                },
+                {
+                  "const": "NEMOCLAW_KUBERNETES_STATE"
+                },
+                {
+                  "pattern": "^(?:NEMOCLAW_MANAGED_K8S_|HELM_|KUBE_|KUBERNETES_SERVICE_)"
+                }
+              ]
+            },
+            "pattern": "^[A-Z_][A-Z0-9_]{0,127}$",
+            "type": "string"
+          },
+          "maxItems": 32,
+          "type": "array",
+          "uniqueItems": true,
+          "x-nemoclaw-error": "Kubernetes environment names must be unique variable names that do not shadow process, trust, proxy, or cluster controls"
+        },
+        "expose": {
+          "$ref": "#/$defs/OpenShiftExpose",
+          "description": "How clients outside the cluster reach the gateway: the endpoint they dial, and the Service or Route that publishes it. The gateway certificate names the endpoint's host. NemoClaw's own commands still forward a free local port to the gateway pod. The endpoint, whether a Service or a Route publishes the gateway, and the Service's type are fixed after the first plan."
+        },
+        "kubeconfig": {
+          "$ref": "#/$defs/FileRef",
+          "description": "Environment reference whose value is the local kubeconfig file path. Requires context; omit both to use the pod's service account. The file and its credentials remain outside configuration and exported state. Process, loader, trust, proxy, cluster, Python, Helm, OpenTofu, and SDK control variable names are reserved.",
+          "properties": {
+            "env": {
+              "errorMessage": "kubeconfig environment reference must not shadow process, trust, proxy, or cluster controls",
+              "not": {
+                "anyOf": [
+                  {
+                    "enum": [
+                      "PATH",
+                      "HOME",
+                      "USERPROFILE",
+                      "KUBECONFIG",
+                      "TMPDIR",
+                      "TMP",
+                      "TEMP",
+                      "SYSTEMROOT",
+                      "COMSPEC",
+                      "PATHEXT",
+                      "SHELL",
+                      "ENV",
+                      "BASH_ENV",
+                      "IFS",
+                      "CDPATH",
+                      "SSL_CERT_FILE",
+                      "SSL_CERT_DIR",
+                      "REQUESTS_CA_BUNDLE",
+                      "CURL_CA_BUNDLE",
+                      "HTTP_PROXY",
+                      "HTTPS_PROXY",
+                      "ALL_PROXY",
+                      "NO_PROXY",
+                      "KUBERNETES_MASTER",
+                      "KUBERNETES_SERVICE_HOST",
+                      "KUBERNETES_SERVICE_PORT",
+                      "KUBERNETES_SERVICE_PORT_HTTPS"
+                    ]
+                  },
+                  {
+                    "pattern": "^(?:PYTHON|HELM|LD_|DYLD_|TF_|TOFU_|PLUGIN_|NEMOCLAW_INTERNAL_)"
+                  }
+                ]
+              },
+              "x-nemoclaw-error": "kubeconfig environment reference must not shadow process, trust, proxy, or cluster controls"
+            }
+          }
+        },
+        "namespace": {
+          "description": "Namespace for this deployment's gateway and generated development authentication resources. An existing namespace is bound by UID and never changed; a missing one is created. A namespace another NemoClaw deployment created is refused.",
+          "maxLength": 63,
+          "minLength": 1,
+          "pattern": "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+          "type": "string"
+        },
+        "resources": {
+          "$ref": "#/$defs/GatewayResources",
+          "description": "CPU and memory for the gateway container, which the chart's resources take as written. Omitted, the gateway requests 250m CPU and 256Mi and is limited to 1 CPU and 2Gi, which fit 256 sandboxes. Set, it replaces all four, and a quantity it leaves out takes Kubernetes' default: a namespace LimitRange's, or for a request, its limit. A change restarts the gateway, and its sandboxes keep running."
+        }
+      },
+      "required": [
+        "namespace",
+        "authentication"
+      ],
+      "type": "object"
+    },
+    "ManagedTarget": {
+      "description": "Where NemoClaw installs a managed gateway: exactly one of docker, podman, kubernetes, and openshift. Each holds only the settings NemoClaw uses to install the gateway there; OpenShell's own settings stay in config and each sandbox's driverConfig.",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "A gateway container on a local Docker engine, which runs every sandbox on that engine.",
+          "properties": {
+            "docker": {
+              "$ref": "#/$defs/DockerTarget",
+              "description": "A gateway container on a local Docker engine, which runs every sandbox on that engine."
+            }
+          },
+          "required": [
+            "docker"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A gateway container on a local rootless Linux Podman engine, which runs every sandbox on that engine. Rootful, remote, and other platforms are unqualified.",
+          "properties": {
+            "podman": {
+              "$ref": "#/$defs/PodmanTarget",
+              "description": "A gateway container on a local rootless Linux Podman engine, which runs every sandbox on that engine. Rootful, remote, and other platforms are unqualified."
+            }
+          },
+          "required": [
+            "podman"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "OpenShell's gateway chart on an existing Kubernetes cluster, which schedules every sandbox.",
+          "properties": {
+            "kubernetes": {
+              "$ref": "#/$defs/ManagedKubernetes",
+              "description": "OpenShell's gateway chart on an existing Kubernetes cluster, which schedules every sandbox."
+            }
+          },
+          "required": [
+            "kubernetes"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "OpenShell's gateway chart on an existing OpenShift cluster, which schedules every sandbox. The namespace assigns the gateway's user and group IDs, and only this target publishes the gateway through a Route.",
+          "properties": {
+            "openshift": {
+              "$ref": "#/$defs/ManagedOpenShift",
+              "description": "OpenShell's gateway chart on an existing OpenShift cluster, which schedules every sandbox. The namespace assigns the gateway's user and group IDs, and only this target publishes the gateway through a Route."
+            }
+          },
+          "required": [
+            "openshift"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "Manifest": {
       "additionalProperties": false,
@@ -1683,6 +2254,8 @@
           "default": 5,
           "description": "Consecutive low-memory samples before the watchdog stops the owned process.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -1699,11 +2272,13 @@
           "default": 12,
           "description": "Available-memory gate in GiB for minFreeGiB. Must be at least minAvailableGiB after defaults.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
         "gpuMemoryGiB": {
-          "description": "Total GPU budget in GiB without a recipe. Must be omitted or zero with a recipe, which supplies its own byte budget.",
+          "description": "GPU budget in GiB for each selected GPU without a recipe. Must be omitted or zero with a recipe, which supplies its own byte budget.",
           "format": "int64",
           "maximum": 96,
           "minimum": 0,
@@ -1711,7 +2286,7 @@
           "x-nemoclaw-default-rule": "Omitted or zero stays zero in the document. Without a recipe or gpuMemoryUtilization, the backend uses 16 GiB. A recipe supplies resources.gpuMemoryBytes; gpuMemoryUtilization requires zero here."
         },
         "gpuMemoryUtilization": {
-          "description": "Optional fraction of observed dedicated GPU memory, from 0.05 through 0.95. Requires hardware with explicit minGpuMemoryBytes, including dedicated-memory named profiles. Excludes unified-memory profiles, recipe, fixed gpuMemoryGiB and explicit KV-cache allocation; vLLM sizes its cache natively.",
+          "description": "Optional fraction of each selected GPU's observed dedicated memory, from 0.05 through 0.95, which vLLM's --gpu-memory-utilization applies to each GPU's own total. Requires hardware with explicit minGpuMemoryBytes, including dedicated-memory named profiles. Excludes unified-memory profiles, recipe, fixed gpuMemoryGiB and explicit KV-cache allocation; vLLM sizes its cache natively.",
           "format": "double",
           "maximum": 0.95,
           "minimum": 0.05,
@@ -1730,13 +2305,16 @@
           "default": 32,
           "description": "Host memory reserve in GiB excluded from the serving budget. At least 6 with a dedicated-memory profile or dedicated hardware, and at least 28 with a unified-memory profile or a recipe.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
         "kvCacheGiB": {
           "default": 8,
-          "description": "KV cache allocation in GiB for ordinary vLLM. Omitted or zero defaults to 8, except gpuMemoryUtilization requires zero and lets vLLM allocate its cache. Recipe serving does not emit this flag.",
+          "description": "KV cache allocation in GiB on each selected GPU for ordinary vLLM, passed as --kv-cache-memory-bytes. Omitted or zero defaults to 8, except gpuMemoryUtilization requires zero and lets vLLM allocate its cache. Recipe serving does not emit this flag.",
           "format": "int64",
+          "maximum": 9223372036854775807,
           "minimum": 0,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects 8 GiB, except gpuMemoryUtilization keeps zero and lets vLLM allocate its cache."
@@ -1754,6 +2332,8 @@
           "default": 8,
           "description": "Available-memory threshold in GiB that contributes a low-memory sample.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -1770,6 +2350,8 @@
           "default": 3,
           "description": "Free-memory threshold in GiB, used when available memory is below freeGateGiB.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         }
@@ -1823,11 +2405,35 @@
       "additionalProperties": false,
       "description": "Sandbox policy selection.",
       "if": {
+        "anyOf": [
+          {
+            "required": [
+              "policy"
+            ]
+          },
+          {
+            "required": [
+              "policyRef"
+            ]
+          }
+        ]
+      },
+      "not": {
         "required": [
-          "policy"
+          "policy",
+          "policyRef"
         ]
       },
       "properties": {
+        "grantRefs": {
+          "description": "Names of grants in spec.grants added to the isolated preset, alongside grants. Names must be unique across both. Excluded by policy and policyRef.",
+          "items": {
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "type": "string"
+          },
+          "type": "array",
+          "uniqueItems": true
+        },
         "grants": {
           "additionalProperties": {
             "$ref": "#/$defs/Grant"
@@ -1837,7 +2443,12 @@
         },
         "policy": {
           "$ref": "#/$defs/ExplicitPolicySelection",
-          "description": "Complete authored OpenShell policy, replacing the isolated preset."
+          "description": "Complete authored OpenShell policy, replacing the isolated preset. Excludes tier and policyRef."
+        },
+        "policyRef": {
+          "description": "Name of a policy in spec.policies, applied as if written in policy.explicit. Excludes tier and policy.",
+          "pattern": "^[a-z][a-z0-9-]{0,39}$",
+          "type": "string"
         },
         "tier": {
           "anyOf": [
@@ -1849,16 +2460,138 @@
             }
           ],
           "default": "isolated",
-          "description": "Isolated policy preset. Omit when declaring policy.explicit; omission without policy selects isolated.",
+          "description": "Isolated policy preset. Omit when declaring policy or policyRef; omitting all three selects isolated.",
           "type": "string",
-          "x-nemoclaw-default-rule": "Omitted or empty selects isolated only without policy.explicit."
+          "x-nemoclaw-default-rule": "Omitted or empty selects isolated only without policy or policyRef."
         }
       },
       "then": {
+        "allOf": [
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "required": [
+                    "grants"
+                  ]
+                },
+                {
+                  "required": [
+                    "grantRefs"
+                  ]
+                }
+              ]
+            }
+          }
+        ],
         "properties": {
           "tier": {
             "const": ""
           }
+        }
+      },
+      "type": "object"
+    },
+    "NgcCredential": {
+      "additionalProperties": false,
+      "description": "An operator-owned regular file on the Docker engine host. NemoClaw never copies its contents into configuration or state.",
+      "properties": {
+        "file": {
+          "description": "Absolute file path. Rotate by selecting a versioned path and explicitly recreating the service; the operator retains and removes the file.",
+          "maxLength": 4096,
+          "minLength": 2,
+          "type": "string"
+        }
+      },
+      "required": [
+        "file"
+      ],
+      "type": "object"
+    },
+    "NimBackend": {
+      "description": "Native backend supported by the managed NIM authentication contract.",
+      "oneOf": [
+        {
+          "const": "vllm",
+          "description": "Native vLLM with bearer authentication supplied through VLLM_API_KEY.",
+          "type": "string"
+        }
+      ]
+    },
+    "NimModel": {
+      "additionalProperties": false,
+      "description": "Native model profile, GPU memory floor, and cache allowance.",
+      "properties": {
+        "cacheBytes": {
+          "description": "Full cache disk allowance in bytes, excluding 16 GiB of working headroom.",
+          "format": "uint64",
+          "maximum": 1099511627776,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "chatTemplateKwargs": {
+          "additionalProperties": true,
+          "description": "Native vLLM default chat-template arguments, passed as JSON. Omission retains native defaults; request-level arguments take precedence.",
+          "type": "object"
+        },
+        "minGpuMemoryBytes": {
+          "description": "Profile's upstream memory floor, in bytes; include activation headroom in the budget.",
+          "format": "uint64",
+          "maximum": 1099511627776,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "name": {
+          "description": "Exact name advertised by NIM and used by the inference route.",
+          "maxLength": 200,
+          "minLength": 1,
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$",
+          "type": "string"
+        },
+        "profile": {
+          "description": "Native profile identifier from this image's embedded manifest.",
+          "pattern": "^[a-f0-9]{64}$",
+          "type": "string"
+        },
+        "toolParser": {
+          "description": "Native vLLM tool parser; a nonempty name enables auto tool choice. Omission leaves native defaults. Match the parser to the model and pinned image.",
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_]*$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "profile",
+        "minGpuMemoryBytes",
+        "cacheBytes"
+      ],
+      "type": "object"
+    },
+    "NimServing": {
+      "additionalProperties": false,
+      "description": "Native listener and generation settings; the public route filter uses the same serving port.",
+      "properties": {
+        "contextTokens": {
+          "description": "Maximum prompt plus generated token count.",
+          "format": "uint64",
+          "maximum": 131072,
+          "minimum": 1024,
+          "type": "integer"
+        },
+        "port": {
+          "description": "Native listener on the private model network; the next port is reserved for its backend.",
+          "format": "uint16",
+          "maximum": 65534,
+          "minimum": 1024,
+          "type": "integer"
+        },
+        "startupTimeoutSeconds": {
+          "description": "Maximum native startup wait in seconds, including profile/cache preparation.",
+          "format": "uint64",
+          "maximum": 7200,
+          "minimum": 60,
+          "type": "integer"
         }
       },
       "type": "object"
@@ -1880,6 +2613,8 @@
           "default": 5,
           "description": "Consecutive low-memory samples before stopping the owned process.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -1896,6 +2631,8 @@
           "default": 12,
           "description": "Available-memory gate for the free-memory threshold.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -1910,13 +2647,15 @@
             }
           ],
           "default": 0,
-          "description": "Fixed serving budget in GiB when utilization is omitted. Omission or zero selects 16 GiB.",
+          "description": "Fixed serving budget in GiB for each selected GPU when utilization is omitted. Omission or zero selects 16 GiB.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero stays zero in the document. Without gpuMemoryUtilization, the installer uses 16 GiB."
         },
         "gpuMemoryUtilization": {
-          "description": "Optional fraction of observed dedicated GPU memory.",
+          "description": "Optional fraction of observed dedicated GPU memory, taken of the smallest selected GPU; the resulting budget applies to each selected GPU.",
           "format": "double",
           "maximum": 0.95,
           "minimum": 0.05,
@@ -1935,6 +2674,8 @@
           "default": 32,
           "description": "Host memory reserve excluded from serving. At least 6 with a dedicated-memory profile or dedicated hardware, and at least 28 with a unified-memory profile.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -1951,6 +2692,8 @@
           "default": 8,
           "description": "Available-memory threshold used by the bounded runtime watchdog.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -1967,6 +2710,8 @@
           "default": 3,
           "description": "Free-memory threshold used below freeGateGiB.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         }
@@ -2011,6 +2756,8 @@
           "default": 32768,
           "description": "Maximum model context length.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -2027,6 +2774,8 @@
           "default": 1,
           "description": "Maximum concurrent sequences.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -2043,6 +2792,8 @@
           "default": 18888,
           "description": "Inference listening port.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -2059,10 +2810,74 @@
           "default": 1800,
           "description": "Seconds allowed for model loading and readiness.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         }
       },
+      "type": "object"
+    },
+    "OpenShiftExpose": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "errorMessage": "expose takes exactly one of service and route",
+          "oneOf": [
+            {
+              "required": [
+                "service"
+              ]
+            },
+            {
+              "required": [
+                "route"
+              ]
+            }
+          ],
+          "x-nemoclaw-error": "expose takes exactly one of service and route"
+        },
+        {
+          "errorMessage": "expose.route needs an endpoint with a DNS name, because the Route's host is the endpoint's and clients send no SNI host name for an IP address; expose.service accepts an IP address",
+          "if": {
+            "required": [
+              "route"
+            ]
+          },
+          "then": {
+            "properties": {
+              "endpoint": {
+                "not": {
+                  "pattern": "^https://[0-9]+(?:\\.[0-9]+){3}:[0-9]+$"
+                }
+              }
+            }
+          },
+          "x-nemoclaw-error": "expose.route needs an endpoint with a DNS name, because the Route's host is the endpoint's and clients send no SNI host name for an IP address; expose.service accepts an IP address"
+        }
+      ],
+      "description": "Publication of a managed OpenShift gateway's endpoint, through exactly one of service and route.",
+      "properties": {
+        "endpoint": {
+          "description": "The address clients outside the cluster dial: `https://HOST:PORT`, with a lowercase DNS name or IPv4 address and an explicit nonzero port, and no path. The gateway certificate names its host.",
+          "errorMessage": "expose.endpoint must be https://HOST:PORT with a lowercase DNS name or IPv4 address, a nonzero port, and no path",
+          "pattern": "^https://[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*:(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$",
+          "patternErrorMessage": "expose.endpoint must be https://HOST:PORT with a lowercase DNS name or IPv4 address, a nonzero port, and no path",
+          "type": "string",
+          "x-nemoclaw-error": "expose.endpoint must be https://HOST:PORT with a lowercase DNS name or IPv4 address, a nonzero port, and no path"
+        },
+        "route": {
+          "$ref": "#/$defs/ExposureRoute",
+          "description": "The gateway chart's own OpenShift Route, which publishes the endpoint's host through the cluster's router and passes TLS through to the gateway by SNI, so TLS and client certificates reach the gateway unchanged. The endpoint's host is a DNS name, since clients send no SNI host name for an IP address, and its port is the one the router serves. Only the openshift target takes it."
+        },
+        "service": {
+          "$ref": "#/$defs/ExposureService",
+          "description": "The gateway chart's own Service, which publishes the endpoint's port and forwards it to the gateway pod. TLS and client certificates pass through to the gateway unchanged."
+        }
+      },
+      "required": [
+        "endpoint"
+      ],
       "type": "object"
     },
     "Overrides": {
@@ -2079,14 +2894,14 @@
           "type": "string"
         },
         "maxTokens": {
-          "description": "Maximum output tokens requested from the native adapter. Planning rejects this field when the bundled adapter does not accept it.",
+          "description": "Maximum output tokens requested from the native adapter. Planning rejects this field when the image's adapter does not accept it.",
           "format": "uint32",
           "maximum": 4294967295,
           "minimum": 1,
           "type": "integer"
         },
         "model": {
-          "description": "Model identifier. For a managed service, match its recipe serving.modelName or, without a recipe, model.repository.",
+          "description": "Model identifier. For a managed service, match its served model: vLLM's recipe serving.modelName, serving.modelName, or model.repository; Ollama's model.name; an Ollama proxy's upstream.model.name.",
           "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}$",
           "type": "string"
         },
@@ -2096,18 +2911,69 @@
           "type": "object"
         },
         "temperature": {
-          "description": "Sampling temperature, passed to Fabric's temperature. Planning checks bundled adapter field support; Fabric validates the range.",
+          "description": "Sampling temperature, passed to Fabric's temperature. Planning rejects this field when the image's adapter does not accept it; Fabric validates the range.",
           "format": "double",
           "type": "number"
         },
         "topP": {
-          "description": "Nucleus sampling probability, passed to Fabric's top_p. Planning checks bundled adapter field support; Fabric validates the range.",
+          "description": "Nucleus sampling probability, passed to Fabric's top_p. Planning rejects this field when the image's adapter does not accept it; Fabric validates the range.",
           "format": "double",
           "type": "number"
         }
       },
       "required": [
         "model"
+      ],
+      "type": "object"
+    },
+    "PodmanTarget": {
+      "additionalProperties": false,
+      "description": "A managed gateway container on a local rootless Linux Podman engine. Podman's socket depends on the user, so engine has no default.",
+      "properties": {
+        "engine": {
+          "description": "The local engine's API service, which NemoClaw installs the gateway with and which runs every sandbox: a Unix socket, or on Windows a local engine's named pipe such as `npipe:////./pipe/docker_engine`, in which case the gateway binds `/var/run/docker.sock` in the engine's VM, as it does on macOS for Docker Desktop's, Colima's, Rancher Desktop's, or a Podman machine's socket.",
+          "errorMessage": "target.podman.engine must name the local Podman API service socket, such as unix:///run/user/1000/podman/podman.sock, or on Windows a Podman machine's named pipe, such as npipe:////./pipe/podman-machine-default",
+          "minLength": 1,
+          "pattern": "^(unix:///|npipe:////\\./pipe/)",
+          "patternErrorMessage": "target.podman.engine must name the local Podman API service socket, such as unix:///run/user/1000/podman/podman.sock, or on Windows a Podman machine's named pipe, such as npipe:////./pipe/podman-machine-default",
+          "type": "string",
+          "x-nemoclaw-error": "target.podman.engine must name the local Podman API service socket, such as unix:///run/user/1000/podman/podman.sock, or on Windows a Podman machine's named pipe, such as npipe:////./pipe/podman-machine-default"
+        },
+        "imagePullPolicy": {
+          "$ref": "#/$defs/ImagePullPolicy",
+          "description": "Image acquisition before local container creation: IfNotPresent, the default, Never, or Always, which contacts the registry before creation or restart."
+        },
+        "networkCIDR": {
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "pattern": "/24$"
+            }
+          ],
+          "description": "Canonical private IPv4 /24 of the network the gateway and its sandboxes share.",
+          "type": "string",
+          "x-nemoclaw-default-rule": "Omitted or empty selects 172.30.N.0/24, where N is the first byte of SHA-256(metadata.uid)."
+        },
+        "port": {
+          "anyOf": [
+            {
+              "const": 0
+            },
+            {
+              "maximum": 65535,
+              "minimum": 1024
+            }
+          ],
+          "default": 17681,
+          "description": "Loopback TCP port the gateway listens on, from 1024 through 65535. NemoClaw and the OpenShell CLI reach the gateway at `http://127.0.0.1:PORT`.",
+          "type": "integer",
+          "x-nemoclaw-default-rule": "Omitted or zero selects the default."
+        }
+      },
+      "required": [
+        "engine"
       ],
       "type": "object"
     },
@@ -2139,6 +3005,20 @@
       },
       "required": [
         "any"
+      ],
+      "type": "object"
+    },
+    "PolicyAuthority": {
+      "additionalProperties": false,
+      "description": "The component that authors every sandbox's policy on a gateway, instead of NemoClaw.",
+      "properties": {
+        "apf": {
+          "$ref": "#/$defs/ApfPolicyAuthority",
+          "description": "APF's admission interceptor replaces each sandbox's policy with its signed bundle's, and APF serves the provider profiles. Sandboxes must not set a policy, policyRef, grants, or grantRefs, and API integrations must not set mcp. NemoClaw requires APF's provenance on each sandbox, records each policy APF issues with a new provenance token, and asks APF to issue its policy again when the loaded policy changes without one."
+        }
+      },
+      "required": [
+        "apf"
       ],
       "type": "object"
     },
@@ -2317,7 +3197,7 @@
           "type": "string"
         },
         "websocket_credential_rewrite": {
-          "description": "Enable OpenShell placeholder rewriting after an allowed REST WebSocket upgrade.",
+          "description": "Enable OpenShell placeholder rewriting in client WebSocket text messages; requires protocol websocket.",
           "type": "boolean"
         }
       },
@@ -2467,6 +3347,8 @@
         "order": {
           "description": "Position among attachments that select the same host; lower values run first. Orders must be unique within the policy; omission means 0.",
           "format": "int32",
+          "maximum": 2147483647,
+          "minimum": -2147483648,
           "type": "integer"
         }
       },
@@ -2478,7 +3360,7 @@
     },
     "PolicyMiddlewareEndpoints": {
       "additionalProperties": false,
-      "description": "Destination hosts selected for a middleware attachment, as exact hosts or DNS globs in endpoint-host syntax.",
+      "description": "Destination hosts selected for a middleware attachment, as exact hosts or DNS globs in endpoint-host syntax, without a port.",
       "properties": {
         "exclude": {
           "description": "Hosts to skip; exclusions take precedence over inclusions.",
@@ -2585,7 +3467,7 @@
       "description": "Resource declarations checked against host observations and produced data.",
       "properties": {
         "gpuMemoryBytes": {
-          "description": "Total serving GPU budget in bytes, including model, caches, and other allocations. Checked against GPU memory on a dedicated-memory GPU, and against host memory with the host reserve on unified memory.",
+          "description": "Serving GPU budget in bytes for each selected GPU, including its share of the model, caches, and other allocations. Checked against each selected GPU's memory on dedicated-memory GPUs, and against host memory with the host reserve on unified memory.",
           "format": "uint64",
           "maximum": 4398046511104,
           "minimum": 4294967296,
@@ -2693,24 +3575,6 @@
       ],
       "type": "object"
     },
-    "Runtime": {
-      "additionalProperties": false,
-      "description": "The compute driver an OpenShell gateway runs sandboxes with. One gateway runs one driver.",
-      "properties": {
-        "provider": {
-          "default": "docker",
-          "description": "Docker, Podman, Kubernetes, or OpenShift profile. Kubernetes and OpenShift require an external gateway or an explicit managed cluster target, and external inference endpoints. OpenShift uses the upstream Kubernetes driver with namespace-assigned identities. A managed service with Podman requires explicit service placement.",
-          "enum": [
-            "docker",
-            "podman",
-            "kubernetes",
-            "openshift"
-          ],
-          "type": "string"
-        }
-      },
-      "type": "object"
-    },
     "Sandbox": {
       "additionalProperties": false,
       "allOf": [
@@ -2745,10 +3609,25 @@
           "$ref": "#/$defs/Agent",
           "description": "The configured agent hosted by this sandbox in one Fabric runtime. Deploy additional agents in separate sandboxes."
         },
+        "cpu": {
+          "description": "CPU limit OpenShell gives the sandbox, as a quantity such as 500m or 2, passed to its resources.limits.cpu: Docker and Podman apply it as a runtime limit, Kubernetes as the container's request and limit. OpenShell validates it. Changing it replaces the sandbox; omission sets no limit.",
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "driverConfig": {
           "additionalProperties": true,
-          "description": "OpenShell's per-driver sandbox configuration, such as mounts, passed through unchanged. NemoClaw sets nothing in it; the gateway must allow driver configuration.",
+          "description": "OpenShell's per-driver sandbox configuration, such as mounts, passed through unchanged. NemoClaw sets nothing in it. The gateway must allow driver configuration: on a managed gateway, unless driverConfig is empty, spec.gateway.config must set allow_driver_config: true in the compute driver's table, such as openshell.drivers.docker, or plan rejects the sandbox.",
           "type": "object"
+        },
+        "gpus": {
+          "description": "GPUs OpenShell assigns to the sandbox's programs, as its resource_requirements.gpu.count; separate from inference services. OpenShell picks the devices unless driverConfig names them. Changing the count replaces the sandbox; omission requests none.",
+          "format": "uint32",
+          "maximum": 4294967295,
+          "minimum": 1,
+          "type": "integer"
         },
         "harness": {
           "$ref": "#/$defs/Harness",
@@ -2765,14 +3644,18 @@
           },
           "description": "Named harness configurations available through harnessRef. Selecting a definition reuses configuration; runtime processes belong to each sandbox.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
         "image": {
           "$ref": "#/$defs/Image",
-          "description": "Kubernetes requires an explicit immutable agent image compatible with the gateway's runtime user and group IDs. For other drivers, omission selects the generic SDK agent image pin; verify that it contains the selected Fabric adapter.",
-          "x-nemoclaw-required": "For Kubernetes sandboxes"
+          "description": "Immutable agent image that contains the selected Fabric adapter and, on Kubernetes, is compatible with the gateway's runtime user and group IDs. Required: no default image is published.",
+          "errorMessage": "image.ref must name an agent image pinned by a SHA-256 digest; use the selected release's image digest or build an image from the same source revision, following docs/build-deploy/build.md#building-agent-images in that source (onboarding links the matching guide)",
+          "x-nemoclaw-error": "image.ref must name an agent image pinned by a SHA-256 digest; use the selected release's image digest or build an image from the same source revision, following docs/build-deploy/build.md#building-agent-images in that source (onboarding links the matching guide)"
         },
         "inferenceProviders": {
           "additionalProperties": {
@@ -2780,7 +3663,10 @@
           },
           "description": "Named inference definitions visible to this sandbox's routes through providerRef. Names must not shadow deployment definitions.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
@@ -2790,7 +3676,10 @@
           },
           "description": "Named inference configurations available through inferenceRef. Definitions resolve providers in their own scope and create no resources until selected.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
@@ -2800,25 +3689,37 @@
           },
           "description": "Named integration definitions selected by this sandbox's agent through integrationRefs. Names must not collide with deployment definitions.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
+        "memory": {
+          "description": "Memory limit OpenShell gives the sandbox, as a quantity such as 512Mi or 4Gi, passed to its resources.limits.memory: Docker and Podman apply it as a runtime limit, Kubernetes as the container's request and limit. OpenShell validates it. Changing it replaces the sandbox; omission sets no limit.",
+          "minLength": 1,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "network": {
           "$ref": "#/$defs/Network",
-          "description": "Sandbox network policy; omission selects isolated egress with grants for declared inference."
+          "description": "Sandbox network policy; omission selects isolated egress with grants for declared inference. Changing network rules, middleware bindings, or grants updates the running sandbox in place; changing filesystem, Landlock, or process settings replaces it."
         },
         "serviceExposures": {
           "additionalProperties": {
             "$ref": "#/$defs/ServiceExposure"
           },
-          "description": "OpenShell service exposures, keyed by service name: loopback ports in the sandbox that the gateway makes reachable at a URL it reports. OpenShell checks the names when it creates the sandbox. Exposures belong to the sandbox's creation: changing them replaces the sandbox.",
+          "description": "OpenShell service exposures, keyed by service name: loopback ports in the sandbox that the gateway makes reachable at a URL it reports. OpenShell checks each name when it exposes the service. Changing them updates the running sandbox's endpoints in place.",
           "maxProperties": 32,
           "type": "object"
         }
       },
       "required": [
-        "agent"
+        "agent",
+        "image"
       ],
       "type": "object"
     },
@@ -2836,6 +3737,7 @@
       "properties": {
         "env": {
           "description": "Uppercase name of the caller environment variable that holds the credential. NEMOCLAW_KUBERNETES_STATE and the NEMOCLAW_MANAGED_K8S_, HELM_, KUBE_, and KUBERNETES_SERVICE_ prefixes are reserved for runtime controls.",
+          "errorMessage": "secret reference must name a valid environment variable that does not shadow managed Kubernetes runtime controls",
           "not": {
             "anyOf": [
               {
@@ -2847,6 +3749,7 @@
             ]
           },
           "pattern": "^[A-Z_][A-Z0-9_]{0,127}$",
+          "patternErrorMessage": "secret reference must name a valid environment variable that does not shadow managed Kubernetes runtime controls",
           "type": "string",
           "x-nemoclaw-error": "secret reference must name a valid environment variable that does not shadow managed Kubernetes runtime controls"
         }
@@ -2865,7 +3768,7 @@
     },
     "ServiceContainer": {
       "additionalProperties": false,
-      "description": "Managed inference CPU and memory limits, IPC, and shared-memory settings.",
+      "description": "Managed inference CPU and memory limits, GPU selection, IPC, and shared-memory settings.",
       "properties": {
         "cpuLimitMillis": {
           "description": "CPU usage limit in millicores. Omission leaves Docker CPU usage unrestricted. Changing the limit replaces the model container.",
@@ -2874,12 +3777,28 @@
           "minimum": 1,
           "type": "integer"
         },
+        "gpuDevices": {
+          "description": "The GPUs the model container gets on a host with several, as `docker run --gpus device=` names them: each a UUID from `nvidia-smi --query-gpu=uuid`, such as `GPU-79b44e99-d10d-a381-8cd6-5ccb073eaea3`, or an index as a string, such as \"1\", which can change when the host boots. List exactly one: serving one model across several GPUs isn't implemented yet. Omission exposes every GPU, and the model runtime then requires the host to have exactly one. Changing the list replaces the model container.",
+          "errorMessage": "container.gpuDevices must list exactly one GPU: serving one model across several GPUs isn't implemented yet",
+          "items": {
+            "errorMessage": "each container.gpuDevices entry must be a lowercase GPU UUID or an index from \"0\" to \"999\"",
+            "pattern": "^(?:GPU-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|0|[1-9][0-9]{0,2})$",
+            "patternErrorMessage": "each container.gpuDevices entry must be a lowercase GPU UUID or an index from \"0\" to \"999\"",
+            "type": "string",
+            "x-nemoclaw-error": "each container.gpuDevices entry must be a lowercase GPU UUID or an index from \"0\" to \"999\""
+          },
+          "maxItems": 1,
+          "minItems": 1,
+          "type": "array",
+          "uniqueItems": true,
+          "x-nemoclaw-error": "container.gpuDevices must list exactly one GPU: serving one model across several GPUs isn't implemented yet"
+        },
         "ipc": {
           "$ref": "#/$defs/ServiceIpc",
           "description": "IPC namespace. Omission uses private; host shares the execution host's IPC namespace."
         },
         "memoryLimitGiB": {
-          "description": "Container memory limit in GiB, independent of the model's GPU budget. Omission retains Docker's 104 GiB limit. Changing the limit replaces the model container.",
+          "description": "Container memory limit in GiB, independent of the model's GPU budget. Omission sets a 104 GiB limit. Changing the limit replaces the model container.",
           "format": "uint64",
           "maximum": 8589934591,
           "minimum": 1,
@@ -3018,7 +3937,7 @@
           "properties": {
             "container": {
               "$ref": "#/$defs/ServiceContainer",
-              "description": "Container CPU and memory limits, IPC, and shared memory for Docker. Native managed Podman inference is unsupported. Omission uses private IPC and 8 GiB of shared memory."
+              "description": "Container CPU and memory limits, GPU selection, IPC, and shared memory for Docker. Native managed Podman inference is unsupported. Omission uses private IPC and 8 GiB of shared memory."
             },
             "hardware": {
               "$ref": "#/$defs/ServiceHardware",
@@ -3026,7 +3945,9 @@
             },
             "image": {
               "description": "Immutable runtime image containing Ollama and the NemoClaw supervisor.",
+              "errorMessage": "service image must be pinned by a SHA-256 digest",
               "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$",
+              "patternErrorMessage": "service image must be pinned by a SHA-256 digest",
               "type": "string",
               "x-nemoclaw-error": "service image must be pinned by a SHA-256 digest"
             },
@@ -3088,14 +4009,18 @@
               "type": "string"
             },
             "engine": {
-              "description": "Local Docker Unix socket. Omission uses the managed gateway engine.",
-              "pattern": "^unix:///[^?#\\x00]*$",
+              "description": "Local Docker engine: a Unix socket, or on Windows a named pipe such as `npipe:////./pipe/docker_engine`. Omission uses the managed gateway engine.",
+              "errorMessage": "proxy engine must be a local Unix socket or named pipe",
+              "pattern": "^(unix:///[^?#\\x00]*|npipe:////\\./pipe/[A-Za-z0-9._-]+)$",
+              "patternErrorMessage": "proxy engine must be a local Unix socket or named pipe",
               "type": "string",
-              "x-nemoclaw-error": "proxy engine must be a local Unix socket"
+              "x-nemoclaw-error": "proxy engine must be a local Unix socket or named pipe"
             },
             "image": {
               "description": "Immutable NemoClaw proxy image. The external daemon runs on the selected Docker host.",
+              "errorMessage": "service image must be pinned by a SHA-256 digest",
               "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$",
+              "patternErrorMessage": "service image must be pinned by a SHA-256 digest",
               "type": "string",
               "x-nemoclaw-error": "service image must be pinned by a SHA-256 digest"
             },
@@ -3287,6 +4212,16 @@
                               "required": [
                                 "enforceEager"
                               ]
+                            },
+                            {
+                              "required": [
+                                "tensorParallelSize"
+                              ]
+                            },
+                            {
+                              "required": [
+                                "pipelineParallelSize"
+                              ]
                             }
                           ]
                         }
@@ -3379,7 +4314,7 @@
             },
             "container": {
               "$ref": "#/$defs/ServiceContainer",
-              "description": "Container CPU and memory limits, IPC, and shared memory for Docker. Native managed Podman inference is unsupported. Omission uses private IPC and 8 GiB of shared memory."
+              "description": "Container CPU and memory limits, GPU selection, IPC, and shared memory for Docker. Native managed Podman inference is unsupported. Omission uses private IPC and 8 GiB of shared memory."
             },
             "hardware": {
               "$ref": "#/$defs/ServiceHardware",
@@ -3388,7 +4323,9 @@
             },
             "image": {
               "description": "Immutable runtime image containing vLLM, the NemoClaw supervisor, and any declared recipe tools.",
+              "errorMessage": "service image must be pinned by a SHA-256 digest",
               "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$",
+              "patternErrorMessage": "service image must be pinned by a SHA-256 digest",
               "type": "string",
               "x-nemoclaw-error": "service image must be pinned by a SHA-256 digest"
             },
@@ -3458,6 +4395,223 @@
         },
         {
           "additionalProperties": false,
+          "dependentRequired": {
+            "placement": [
+              "publication"
+            ],
+            "publication": [
+              "placement"
+            ]
+          },
+          "description": "Managed llama.cpp runtime and immutable GGUF.",
+          "properties": {
+            "authentication": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ServiceAuthentication"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Native bearer authentication using a platform-supplied key or retained generated credential."
+            },
+            "container": {
+              "$ref": "#/$defs/ServiceContainer",
+              "description": "Container CPU and memory limits, GPU selection, IPC, and shared memory for Docker. Native managed Podman inference is unsupported. Omission uses private IPC and 8 GiB of shared memory."
+            },
+            "hardware": {
+              "$ref": "#/$defs/ServiceHardware",
+              "description": "Execution hardware observed before acquisition and startup; one NVIDIA CUDA GPU is required."
+            },
+            "image": {
+              "description": "Immutable image containing llama-server and the NemoClaw supervisor.",
+              "errorMessage": "service image must be pinned by a SHA-256 digest",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$",
+              "patternErrorMessage": "service image must be pinned by a SHA-256 digest",
+              "type": "string",
+              "x-nemoclaw-error": "service image must be pinned by a SHA-256 digest"
+            },
+            "imagePullPolicy": {
+              "$ref": "#/$defs/ImagePullPolicy",
+              "description": "Image acquisition before container creation. Omission means IfNotPresent.",
+              "enum": [
+                "IfNotPresent",
+                "Never"
+              ]
+            },
+            "kind": {
+              "const": "llamaCpp",
+              "description": "Supported installer selected by this service definition.",
+              "type": "string"
+            },
+            "memory": {
+              "$ref": "#/$defs/SingleGpuMemory32",
+              "description": "Declared admission budget and resident host memory protection."
+            },
+            "model": {
+              "$ref": "#/$defs/GgufModel",
+              "description": "One immutable public GGUF artifact; no model-source credential is resolved."
+            },
+            "placement": {
+              "$ref": "#/$defs/ServicePlacement",
+              "description": "SSH Docker placement. Required with an external gateway or Podman sandbox; requires publication.",
+              "x-nemoclaw-required": "With external gateway or Podman; paired with publication"
+            },
+            "publication": {
+              "$ref": "#/$defs/ServicePublication",
+              "description": "Private inference address reachable by OpenShell. Required with placement.",
+              "x-nemoclaw-required": "With placement"
+            },
+            "serving": {
+              "$ref": "#/$defs/LlamaCppServing",
+              "description": "Native llama-server context, batching, alias and readiness deadline."
+            },
+            "updatePolicy": {
+              "$ref": "#/$defs/ServiceUpdatePolicy",
+              "default": "Preserve",
+              "description": "Preserve refuses replacement of a running Docker model container. Recreate permits sequential replacement and possible downtime until removed or changed."
+            }
+          },
+          "required": [
+            "kind",
+            "image",
+            "hardware",
+            "model"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "dependentRequired": {
+            "placement": [
+              "publication"
+            ],
+            "publication": [
+              "placement"
+            ]
+          },
+          "description": "Native vLLM-backed NIM behind a private Docker network and route filter.",
+          "properties": {
+            "authentication": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ServiceAuthentication"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Native vLLM bearer authentication; the published listener filters management routes."
+            },
+            "backend": {
+              "$ref": "#/$defs/NimBackend",
+              "description": "Explicit native backend; other NIM engines are unsupported."
+            },
+            "backendNetworkCIDR": {
+              "description": "Dedicated canonical private IPv4 /24, distinct from all other service and gateway networks on this engine.",
+              "type": "string"
+            },
+            "container": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ServiceContainer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Docker execution limits and GPU selection, separate from native memory protection."
+            },
+            "hardware": {
+              "$ref": "#/$defs/ServiceHardware",
+              "description": "Required GPU and execution-host compatibility."
+            },
+            "image": {
+              "description": "Digest-pinned native NIM image containing the NemoClaw supervisor and nginx.",
+              "errorMessage": "service image must be pinned by a SHA-256 digest",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$",
+              "patternErrorMessage": "service image must be pinned by a SHA-256 digest",
+              "type": "string",
+              "x-nemoclaw-error": "service image must be pinned by a SHA-256 digest"
+            },
+            "imagePullPolicy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ImagePullPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "IfNotPresent acquires a missing image; Never requires a locally installed image.",
+              "enum": [
+                "IfNotPresent",
+                "Never"
+              ]
+            },
+            "kind": {
+              "const": "nim",
+              "description": "Supported installer selected by this service definition.",
+              "type": "string"
+            },
+            "memory": {
+              "$ref": "#/$defs/SingleGpuMemory40",
+              "description": "GPU budget and host memory protection."
+            },
+            "model": {
+              "$ref": "#/$defs/NimModel",
+              "description": "Exact native model and embedded profile."
+            },
+            "ngcCredential": {
+              "$ref": "#/$defs/NgcCredential",
+              "description": "Operator-owned NGC credential file on the selected Docker host, mounted read-only for native startup."
+            },
+            "placement": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ServicePlacement"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Explicit SSH Docker placement; pair with publication. Omission inherits a managed local Docker gateway."
+            },
+            "publication": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ServicePublication"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Private published inference address reachable by OpenShell; pair with placement."
+            },
+            "serving": {
+              "$ref": "#/$defs/NimServing",
+              "description": "Native ports, context length, and startup wait."
+            },
+            "updatePolicy": {
+              "$ref": "#/$defs/ServiceUpdatePolicy",
+              "default": "Preserve",
+              "description": "Preserve refuses model replacement; Recreate permits sequential replacement and downtime during explicit apply."
+            }
+          },
+          "required": [
+            "kind",
+            "image",
+            "backendNetworkCIDR",
+            "ngcCredential",
+            "backend",
+            "hardware",
+            "model"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
           "description": "Image-owned container with explicit launch settings and bounded readiness.",
           "properties": {
             "command": {
@@ -3494,7 +4648,9 @@
             },
             "image": {
               "description": "Immutable application image. The image owns its entrypoint and default command.",
+              "errorMessage": "service image must be pinned by a SHA-256 digest",
               "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$",
+              "patternErrorMessage": "service image must be pinned by a SHA-256 digest",
               "type": "string",
               "x-nemoclaw-error": "service image must be pinned by a SHA-256 digest"
             },
@@ -3558,7 +4714,7 @@
       "anyOf": [
         {
           "$ref": "#/$defs/DedicatedHardware",
-          "description": "One NVIDIA GPU with dedicated memory on Linux AMD64."
+          "description": "NVIDIA GPUs with dedicated memory on Linux AMD64; each selected GPU must meet the requirements."
         },
         {
           "additionalProperties": false,
@@ -3632,7 +4788,7 @@
               "type": "string"
             },
             "minGpuMemoryBytes": {
-              "description": "Minimum dedicated GPU memory in bytes, from 4 GiB through 4 TiB. Required with gpuMemoryUtilization; forbidden for unified-memory profiles. Fixed budgets otherwise use observed capacity.",
+              "description": "Minimum dedicated memory of each selected GPU in bytes, from 4 GiB through 4 TiB. Required with gpuMemoryUtilization; forbidden for unified-memory profiles. Fixed budgets otherwise use observed capacity.",
               "format": "uint64",
               "maximum": 4398046511104,
               "minimum": 4294967296,
@@ -3732,6 +4888,8 @@
           "default": 1024,
           "description": "Maximum tokens in a scheduled batch.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -3748,6 +4906,8 @@
           "default": 32768,
           "description": "Maximum model context length in tokens.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -3777,6 +4937,8 @@
           "default": 1,
           "description": "Maximum concurrent sequences.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -3793,6 +4955,14 @@
           "description": "Optional advertised model name without a recipe. Omission uses the model repository; routes must match the advertised name.",
           "type": "string"
         },
+        "pipelineParallelSize": {
+          "description": "vLLM's --pipeline-parallel-size without a recipe: how many GPU stages each hold a range of layers. vLLM uses tensor × pipeline parallel size GPUs; selected GPUs the layout doesn't use stay reserved but idle.",
+          "format": "uint64",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer",
+          "x-nemoclaw-default-rule": "Omission gives vLLM's default of 1. Must be omitted with a recipe, which sets its own."
+        },
         "port": {
           "anyOf": [
             {
@@ -3806,6 +4976,8 @@
           "default": 18888,
           "description": "Inference listening port. Explicit publication must use this port.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
         },
@@ -3836,8 +5008,18 @@
           "default": 1800,
           "description": "Seconds allowed for backend readiness before startup fails.",
           "format": "int64",
+          "maximum": 9223372036854775807,
+          "minimum": -9223372036854775808,
           "type": "integer",
           "x-nemoclaw-default-rule": "Omitted or zero selects the default."
+        },
+        "tensorParallelSize": {
+          "description": "vLLM's --tensor-parallel-size without a recipe: how many GPUs split each layer. vLLM checks the layout against the GPUs it sees and the model when it starts, and fails startup if they don't support it.",
+          "format": "uint64",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer",
+          "x-nemoclaw-default-rule": "Omission gives vLLM the number of container.gpuDevices entries, or 1 without them, when pipelineParallelSize is also omitted, and vLLM's default of 1 when it's set. Must be omitted with a recipe, which sets its own."
         },
         "toolParser": {
           "default": "",
@@ -3919,6 +5101,14 @@
           "pattern": "^[a-zA-Z0-9._/][a-zA-Z0-9._/-]*$",
           "type": "string"
         },
+        "pipelineParallelSize": {
+          "description": "vLLM's --pipeline-parallel-size: how many GPU stages each hold a range of layers.",
+          "format": "uint64",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer",
+          "x-nemoclaw-default-rule": "Omission selects vLLM's default of 1."
+        },
         "preparedEnvironment": {
           "additionalProperties": {
             "type": "string"
@@ -3950,6 +5140,14 @@
           "maxLength": 256,
           "type": "string"
         },
+        "tensorParallelSize": {
+          "description": "vLLM's --tensor-parallel-size: how many GPUs split each layer. vLLM checks the layout against the GPUs it sees and the model when it starts.",
+          "format": "uint64",
+          "maximum": 16,
+          "minimum": 1,
+          "type": "integer",
+          "x-nemoclaw-default-rule": "Omission selects vLLM's default of 1."
+        },
         "toolParser": {
           "anyOf": [
             {
@@ -3970,13 +5168,124 @@
       ],
       "type": "object"
     },
+    "SingleGpuMemory32": {
+      "additionalProperties": false,
+      "description": "Single-GPU admission budget and continuous host memory thresholds.",
+      "properties": {
+        "consecutiveSamples": {
+          "description": "Consecutive low-memory observations required to stop native inference.",
+          "format": "uint64",
+          "maximum": 5,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "freeGateGiB": {
+          "description": "Available-memory gate for the free-memory threshold, in GiB.",
+          "format": "uint64",
+          "maximum": 24,
+          "minimum": 6,
+          "type": "integer"
+        },
+        "gpuMemoryGiB": {
+          "description": "GPU budget in GiB; native allocation semantics depend on the backend.",
+          "format": "uint64",
+          "maximum": 512,
+          "minimum": 4,
+          "type": "integer"
+        },
+        "hostReserveGiB": {
+          "description": "Host memory reserved outside the native model allocation, in GiB.",
+          "format": "uint64",
+          "maximum": 64,
+          "minimum": 28,
+          "type": "integer"
+        },
+        "minAvailableGiB": {
+          "description": "Stop threshold for available host memory, in GiB.",
+          "format": "uint64",
+          "maximum": 16,
+          "minimum": 6,
+          "type": "integer"
+        },
+        "minFreeGiB": {
+          "description": "Stop threshold for free host memory, in GiB.",
+          "format": "uint64",
+          "maximum": 8,
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "SingleGpuMemory40": {
+      "additionalProperties": false,
+      "description": "Single-GPU admission budget and continuous host memory thresholds.",
+      "properties": {
+        "consecutiveSamples": {
+          "description": "Consecutive low-memory observations required to stop native inference.",
+          "format": "uint64",
+          "maximum": 5,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "freeGateGiB": {
+          "description": "Available-memory gate for the free-memory threshold, in GiB.",
+          "format": "uint64",
+          "maximum": 24,
+          "minimum": 6,
+          "type": "integer"
+        },
+        "gpuMemoryGiB": {
+          "description": "GPU budget in GiB; native allocation semantics depend on the backend.",
+          "format": "uint64",
+          "maximum": 512,
+          "minimum": 4,
+          "type": "integer"
+        },
+        "hostReserveGiB": {
+          "description": "Host memory reserved outside the native model allocation, in GiB.",
+          "format": "uint64",
+          "maximum": 64,
+          "minimum": 28,
+          "type": "integer"
+        },
+        "minAvailableGiB": {
+          "description": "Stop threshold for available host memory, in GiB.",
+          "format": "uint64",
+          "maximum": 16,
+          "minimum": 6,
+          "type": "integer"
+        },
+        "minFreeGiB": {
+          "description": "Stop threshold for free host memory, in GiB.",
+          "format": "uint64",
+          "maximum": 8,
+          "minimum": 2,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "Spec": {
       "additionalProperties": false,
-      "description": "The configuration requires one to 32 named sandboxes and at least one selected inference provider. Managed packages declared under services are installed independently of their consumers.",
+      "description": "The configuration requires at least one named sandbox and at least one selected inference provider. Managed packages declared under services are installed independently of their consumers.",
       "properties": {
         "gateway": {
           "$ref": "#/$defs/Gateway",
           "description": "OpenShell gateway connection or managed gateway settings."
+        },
+        "grants": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Grant"
+          },
+          "description": "Named network grants available to sandbox networks through grantRefs. Each selected grant becomes a policy rule with its definition's name; unselected grants are validated but grant nothing.",
+          "propertyNames": {
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
+          },
+          "type": "object"
         },
         "harnesses": {
           "additionalProperties": {
@@ -3984,7 +5293,10 @@
           },
           "description": "Named harness configurations available through harnessRef. Selecting a definition reuses configuration; runtime processes belong to each sandbox.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
@@ -3994,7 +5306,10 @@
           },
           "description": "Named inference definitions available to sandbox routes through providerRef. Unselected definitions create no resources or credential requirements.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
@@ -4004,7 +5319,10 @@
           },
           "description": "Named inference configurations available through inferenceRef. Definitions resolve providers in their own scope and create no resources until selected.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
@@ -4014,7 +5332,23 @@
           },
           "description": "Named integration definitions shared by agents through integrationRefs. Definitions alone grant no access.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
+          },
+          "type": "object"
+        },
+        "policies": {
+          "additionalProperties": {
+            "$ref": "#/$defs/ExplicitPolicy"
+          },
+          "description": "Named complete OpenShell sandbox policies available to sandbox networks through policyRef. Unselected policies are validated but apply to no sandbox.",
+          "propertyNames": {
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
@@ -4030,11 +5364,13 @@
           "additionalProperties": {
             "$ref": "#/$defs/Sandbox"
           },
-          "description": "One to 32 named sandboxes. Each runs one agent through its selected Fabric adapter. Declaration order does not select a default sandbox or agent.",
-          "maxProperties": 32,
+          "description": "Named sandboxes: one to 256 with a kubernetes or openshift gateway target, whose cluster schedules them, and one to 32 with docker or podman, which run every sandbox on one host. Each runs one agent through its selected Fabric adapter and attaches at most 32 providers, OpenShell's limit per sandbox: its selected inference providers, web search, and api integrations. Declaration order does not select a default sandbox or agent.",
           "minProperties": 1,
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         },
@@ -4044,7 +5380,10 @@
           },
           "description": "Named managed container services to install, verify once, and remove during destroy. Inference providers may consume their connection through serviceRef.",
           "propertyNames": {
-            "pattern": "^[a-z][a-z0-9-]{0,39}$"
+            "errorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "patternErrorMessage": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters",
+            "x-nemoclaw-error": "names must start with a lowercase letter and use only lowercase letters, digits, and hyphens, up to 40 characters"
           },
           "type": "object"
         }
@@ -4113,162 +5452,6 @@
   "additionalProperties": false,
   "allOf": [
     {
-      "if": {
-        "not": {
-          "properties": {
-            "spec": {
-              "properties": {
-                "gateway": {
-                  "properties": {
-                    "runtime": {
-                      "properties": {
-                        "provider": {
-                          "const": "podman"
-                        }
-                      },
-                      "required": [
-                        "provider"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "runtime"
-                  ]
-                }
-              },
-              "required": [
-                "gateway"
-              ]
-            }
-          },
-          "required": [
-            "spec"
-          ]
-        }
-      },
-      "then": {
-        "properties": {
-          "spec": {
-            "properties": {
-              "gateway": {
-                "properties": {
-                  "imagePullPolicy": {
-                    "enum": [
-                      "IfNotPresent",
-                      "Never"
-                    ]
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "properties": {
-          "spec": {
-            "properties": {
-              "gateway": {
-                "properties": {
-                  "management": {
-                    "const": "managed"
-                  }
-                },
-                "required": [
-                  "management"
-                ]
-              }
-            },
-            "required": [
-              "gateway"
-            ]
-          }
-        },
-        "required": [
-          "spec"
-        ]
-      },
-      "then": {
-        "else": {
-          "properties": {
-            "spec": {
-              "properties": {
-                "gateway": {
-                  "properties": {
-                    "runtime": {
-                      "properties": {
-                        "provider": {
-                          "enum": [
-                            "docker",
-                            "podman"
-                          ]
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-          }
-        },
-        "if": {
-          "properties": {
-            "spec": {
-              "properties": {
-                "gateway": {
-                  "required": [
-                    "kubernetes"
-                  ]
-                }
-              },
-              "required": [
-                "gateway"
-              ]
-            }
-          },
-          "required": [
-            "spec"
-          ]
-        },
-        "then": {
-          "properties": {
-            "spec": {
-              "properties": {
-                "gateway": {
-                  "properties": {
-                    "runtime": {
-                      "properties": {
-                        "provider": {
-                          "enum": [
-                            "kubernetes",
-                            "openshift"
-                          ]
-                        }
-                      },
-                      "required": [
-                        "provider"
-                      ]
-                    }
-                  },
-                  "required": [
-                    "runtime"
-                  ]
-                }
-              },
-              "required": [
-                "gateway"
-              ]
-            }
-          },
-          "required": [
-            "spec"
-          ]
-        }
-      }
-    },
-    {
       "else": {
         "properties": {
           "spec": {
@@ -4277,6 +5460,7 @@
                 "additionalProperties": {
                   "properties": {
                     "image": {
+                      "errorMessage": "image.metadata is available only for Kubernetes and OpenShift; Docker and Podman use engine image inspection",
                       "not": {
                         "anyOf": [
                           {
@@ -4285,7 +5469,8 @@
                             ]
                           }
                         ]
-                      }
+                      },
+                      "x-nemoclaw-error": "image.metadata is available only for Kubernetes and OpenShift; Docker and Podman use engine image inspection"
                     }
                   }
                 }
@@ -4300,22 +5485,23 @@
             "properties": {
               "gateway": {
                 "properties": {
-                  "runtime": {
-                    "properties": {
-                      "provider": {
-                        "enum": [
-                          "kubernetes",
+                  "target": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "kubernetes"
+                        ]
+                      },
+                      {
+                        "required": [
                           "openshift"
                         ]
                       }
-                    },
-                    "required": [
-                      "provider"
                     ]
                   }
                 },
                 "required": [
-                  "runtime"
+                  "target"
                 ]
               }
             },
@@ -4336,13 +5522,7 @@
                 "additionalProperties": {
                   "properties": {
                     "image": {
-                      "properties": {
-                        "ref": {
-                          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._:/-]*@sha256:[a-f0-9]{64}$"
-                        }
-                      },
                       "required": [
-                        "ref",
                         "metadata"
                       ]
                     }
@@ -4364,28 +5544,30 @@
       }
     },
     {
+      "errorMessage": "the kubernetes and openshift targets require external inference endpoints; managed services are not supported",
       "if": {
         "properties": {
           "spec": {
             "properties": {
               "gateway": {
                 "properties": {
-                  "runtime": {
-                    "properties": {
-                      "provider": {
-                        "enum": [
-                          "kubernetes",
+                  "target": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "kubernetes"
+                        ]
+                      },
+                      {
+                        "required": [
                           "openshift"
                         ]
                       }
-                    },
-                    "required": [
-                      "provider"
                     ]
                   }
                 },
                 "required": [
-                  "runtime"
+                  "target"
                 ]
               }
             },
@@ -4399,73 +5581,710 @@
         ]
       },
       "then": {
-        "allOf": [
-          {
-            "anyOf": [
-              {
-                "properties": {
-                  "spec": {
-                    "properties": {
-                      "gateway": {
-                        "properties": {
-                          "management": {
-                            "const": "external"
-                          }
-                        },
-                        "required": [
-                          "management"
-                        ]
-                      }
-                    },
-                    "required": [
-                      "gateway"
-                    ]
-                  }
-                },
-                "required": [
-                  "spec"
-                ]
-              },
-              {
-                "properties": {
-                  "spec": {
-                    "properties": {
-                      "gateway": {
-                        "properties": {
-                          "management": {
-                            "const": "managed"
-                          }
-                        },
-                        "required": [
-                          "management",
-                          "kubernetes"
-                        ]
-                      }
-                    },
-                    "required": [
-                      "gateway"
-                    ]
-                  }
-                },
-                "required": [
-                  "spec"
-                ]
+        "properties": {
+          "spec": {
+            "properties": {
+              "services": {
+                "maxProperties": 0
               }
-            ]
-          },
+            }
+          }
+        }
+      },
+      "x-nemoclaw-error": "the kubernetes and openshift targets require external inference endpoints; managed services are not supported"
+    },
+    {
+      "errorMessage": "OpenShell refuses a sandbox's driverConfig unless the gateway allows driver configuration; set allow_driver_config: true in the openshell.drivers.docker table of spec.gateway.config",
+      "if": {
+        "allOf": [
           {
             "properties": {
               "spec": {
                 "properties": {
-                  "services": {
-                    "maxProperties": 0
+                  "gateway": {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "target": {
+                            "required": [
+                              "docker"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "target"
+                        ]
+                      },
+                      {
+                        "not": {
+                          "required": [
+                            "target"
+                          ]
+                        }
+                      }
+                    ],
+                    "properties": {
+                      "management": {
+                        "const": "managed"
+                      }
+                    },
+                    "required": [
+                      "management"
+                    ]
+                  }
+                },
+                "required": [
+                  "gateway"
+                ]
+              }
+            },
+            "required": [
+              "spec"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell.drivers.docker": {
+                                  "properties": {
+                                    "allow_driver_config": {
+                                      "const": true
+                                    }
+                                  },
+                                  "required": [
+                                    "allow_driver_config"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell.drivers.docker"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                },
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell.drivers": {
+                                  "properties": {
+                                    "docker": {
+                                      "properties": {
+                                        "allow_driver_config": {
+                                          "const": true
+                                        }
+                                      },
+                                      "required": [
+                                        "allow_driver_config"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "docker"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell.drivers"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                },
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell": {
+                                  "properties": {
+                                    "drivers": {
+                                      "properties": {
+                                        "docker": {
+                                          "properties": {
+                                            "allow_driver_config": {
+                                              "const": true
+                                            }
+                                          },
+                                          "required": [
+                                            "allow_driver_config"
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "docker"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "drivers"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "spec": {
+            "properties": {
+              "sandboxes": {
+                "additionalProperties": {
+                  "properties": {
+                    "driverConfig": {
+                      "maxProperties": 0
+                    }
                   }
                 }
               }
             }
           }
-        ],
-        "x-nemoclaw-error": "Kubernetes requires an external gateway or an explicit managed Kubernetes target, and external inference endpoints; managed services are not supported"
+        }
+      },
+      "x-nemoclaw-error": "OpenShell refuses a sandbox's driverConfig unless the gateway allows driver configuration; set allow_driver_config: true in the openshell.drivers.docker table of spec.gateway.config"
+    },
+    {
+      "errorMessage": "OpenShell refuses a sandbox's driverConfig unless the gateway allows driver configuration; set allow_driver_config: true in the openshell.drivers.podman table of spec.gateway.config",
+      "if": {
+        "allOf": [
+          {
+            "properties": {
+              "spec": {
+                "properties": {
+                  "gateway": {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "target": {
+                            "required": [
+                              "podman"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "target"
+                        ]
+                      }
+                    ],
+                    "properties": {
+                      "management": {
+                        "const": "managed"
+                      }
+                    },
+                    "required": [
+                      "management"
+                    ]
+                  }
+                },
+                "required": [
+                  "gateway"
+                ]
+              }
+            },
+            "required": [
+              "spec"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell.drivers.podman": {
+                                  "properties": {
+                                    "allow_driver_config": {
+                                      "const": true
+                                    }
+                                  },
+                                  "required": [
+                                    "allow_driver_config"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell.drivers.podman"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                },
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell.drivers": {
+                                  "properties": {
+                                    "podman": {
+                                      "properties": {
+                                        "allow_driver_config": {
+                                          "const": true
+                                        }
+                                      },
+                                      "required": [
+                                        "allow_driver_config"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "podman"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell.drivers"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                },
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell": {
+                                  "properties": {
+                                    "drivers": {
+                                      "properties": {
+                                        "podman": {
+                                          "properties": {
+                                            "allow_driver_config": {
+                                              "const": true
+                                            }
+                                          },
+                                          "required": [
+                                            "allow_driver_config"
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "podman"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "drivers"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "spec": {
+            "properties": {
+              "sandboxes": {
+                "additionalProperties": {
+                  "properties": {
+                    "driverConfig": {
+                      "maxProperties": 0
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "x-nemoclaw-error": "OpenShell refuses a sandbox's driverConfig unless the gateway allows driver configuration; set allow_driver_config: true in the openshell.drivers.podman table of spec.gateway.config"
+    },
+    {
+      "errorMessage": "OpenShell refuses a sandbox's driverConfig unless the gateway allows driver configuration; set allow_driver_config: true in the openshell.drivers.kubernetes table of spec.gateway.config",
+      "if": {
+        "allOf": [
+          {
+            "properties": {
+              "spec": {
+                "properties": {
+                  "gateway": {
+                    "anyOf": [
+                      {
+                        "properties": {
+                          "target": {
+                            "required": [
+                              "kubernetes"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "target"
+                        ]
+                      },
+                      {
+                        "properties": {
+                          "target": {
+                            "required": [
+                              "openshift"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "target"
+                        ]
+                      }
+                    ],
+                    "properties": {
+                      "management": {
+                        "const": "managed"
+                      }
+                    },
+                    "required": [
+                      "management"
+                    ]
+                  }
+                },
+                "required": [
+                  "gateway"
+                ]
+              }
+            },
+            "required": [
+              "spec"
+            ]
+          },
+          {
+            "not": {
+              "anyOf": [
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell.drivers.kubernetes": {
+                                  "properties": {
+                                    "allow_driver_config": {
+                                      "const": true
+                                    }
+                                  },
+                                  "required": [
+                                    "allow_driver_config"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell.drivers.kubernetes"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                },
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell.drivers": {
+                                  "properties": {
+                                    "kubernetes": {
+                                      "properties": {
+                                        "allow_driver_config": {
+                                          "const": true
+                                        }
+                                      },
+                                      "required": [
+                                        "allow_driver_config"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "kubernetes"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell.drivers"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                },
+                {
+                  "properties": {
+                    "spec": {
+                      "properties": {
+                        "gateway": {
+                          "properties": {
+                            "config": {
+                              "properties": {
+                                "openshell": {
+                                  "properties": {
+                                    "drivers": {
+                                      "properties": {
+                                        "kubernetes": {
+                                          "properties": {
+                                            "allow_driver_config": {
+                                              "const": true
+                                            }
+                                          },
+                                          "required": [
+                                            "allow_driver_config"
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "kubernetes"
+                                      ]
+                                    }
+                                  },
+                                  "required": [
+                                    "drivers"
+                                  ]
+                                }
+                              },
+                              "required": [
+                                "openshell"
+                              ]
+                            }
+                          },
+                          "required": [
+                            "config"
+                          ]
+                        }
+                      },
+                      "required": [
+                        "gateway"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "spec"
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      },
+      "then": {
+        "properties": {
+          "spec": {
+            "properties": {
+              "sandboxes": {
+                "additionalProperties": {
+                  "properties": {
+                    "driverConfig": {
+                      "maxProperties": 0
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "x-nemoclaw-error": "OpenShell refuses a sandbox's driverConfig unless the gateway allows driver configuration; set allow_driver_config: true in the openshell.drivers.kubernetes table of spec.gateway.config"
+    },
+    {
+      "else": {
+        "properties": {
+          "spec": {
+            "properties": {
+              "sandboxes": {
+                "errorMessage": "a document holds at most 32 sandboxes with a Docker or Podman gateway, which runs every sandbox on one host; Kubernetes and OpenShift allow 256",
+                "maxProperties": 32,
+                "x-nemoclaw-error": "a document holds at most 32 sandboxes with a Docker or Podman gateway, which runs every sandbox on one host; Kubernetes and OpenShift allow 256"
+              }
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "spec": {
+            "properties": {
+              "gateway": {
+                "properties": {
+                  "target": {
+                    "anyOf": [
+                      {
+                        "required": [
+                          "kubernetes"
+                        ]
+                      },
+                      {
+                        "required": [
+                          "openshift"
+                        ]
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "target"
+                ]
+              }
+            },
+            "required": [
+              "gateway"
+            ]
+          }
+        },
+        "required": [
+          "spec"
+        ]
+      },
+      "then": {
+        "properties": {
+          "spec": {
+            "properties": {
+              "sandboxes": {
+                "errorMessage": "a document holds at most 256 sandboxes with a Kubernetes or OpenShift gateway, which bounds what one gateway and state affect; split a larger fleet across documents",
+                "maxProperties": 256,
+                "x-nemoclaw-error": "a document holds at most 256 sandboxes with a Kubernetes or OpenShift gateway, which bounds what one gateway and state affect; split a larger fleet across documents"
+              }
+            }
+          }
+        }
       }
     }
   ],
@@ -4500,8 +6319,8 @@
   "type": "object",
   "x-nemoclaw-parser-checks": [
     "Document::parse rejects YAML aliases, anchors, merge keys, all explicit tags (including core tags such as !!binary), duplicate keys, multiple documents, and input larger than 1 MiB. It applies the compiled input schema before defaulting; Document::validate applies the normalized schema and semantic checks, including for directly constructed Rust values.",
-    "The parser checks the shape of every endpoint URL and the gateway endpoint's transport and address policy; OpenShell checks inference destinations when sandboxes connect. It also checks managed gateway port bounds, canonical private IPv4 /24 networks, local engine socket syntax, and publication address/port/network agreement.",
-    "Managed Kubernetes requires a namespace and an authentication profile, and a kubeconfig environment reference and context together; omitting both selects the service account of the pod that runs NemoClaw. Agent Sandbox and a default StorageClass are platform prerequisites that are not checked. Its HTTPS endpoint is exactly 127.0.0.1 with an explicit port from 1 through 65535 and no path. Local engine fields and managed inference services are excluded; gateway.runtime.provider is kubernetes or openshift. OpenShift uses the upstream Kubernetes driver and requires platform-owned OpenShift security prerequisites. Namespace identity, ownership, and credential files are checked during operations.",
+    "The parser checks the shape of every endpoint URL and the gateway endpoint's transport and address policy; OpenShell checks inference destinations when sandboxes connect. It also checks canonical private IPv4 /24 networks, local engine socket syntax, and publication address/port/network agreement.",
+    "A managed kubernetes or openshift target requires a namespace and an authentication profile, and a kubeconfig environment reference and context together; omitting both selects the service account of the pod that runs NemoClaw. Agent Sandbox, and the StorageClass that dataStorageClass names or else a default one, are platform prerequisites that are not checked. Each request in resources must not exceed its limit, compared in millicores or mebibytes. Without expose, the document names no endpoint: each command forwards a free local port to the gateway pod. With it, expose.endpoint names a lowercase DNS name or IPv4 address and an explicit port. expose.service has the chart's NodePort Service publish that port, which Kubernetes checks against the cluster's node-port range; expose.route, only on the openshift target, has the chart's pass-through Route publish the host, which must be a DNS name, at the port the cluster's router serves. Managed inference services are excluded. OpenShift uses the upstream Kubernetes driver and requires platform-owned OpenShift security prerequisites. Namespace identity, ownership, and credential files are checked during operations.",
     "Explicit sandbox policies are also checked by the pinned OpenShell policy parser and validator, including protocol-specific rule semantics, process identities, filesystem paths, and destination address restrictions.",
     "Explicit filesystem grants must permit reads of the paths the selected image's runtime requires, such as Fabric's /opt/fabric; parent and read-write grants count. Planning checks them against the image's metadata; it does not resolve symlinks or establish runtime permissions.",
     "The schema requires an explicit default for multiple model choices. Rust checks unique route names, that the default names a route, and that native model and tool fields have valid structural shapes. Fabric validates adapter-specific combinations.",
@@ -4509,7 +6328,7 @@
     "The schema requires exactly one sandbox harness or harnessRef and rejects agent-level harness selection. Rust resolves visible harnesses without shadowing. Each sandbox requires one agent and hosts one Fabric runtime using the sandbox-selected implementation. Shared definitions reuse configuration across sandboxes.",
     "Native reasoning-effort identifiers are preserved for Fabric validation. Managed inference services may constrain routes to their declared served model.",
     "Rust resolves inferenceRef from enclosing inferences, preserves declaration scope for nested provider references, and rejects missing names and shadowing. The schema rejects inline/reference ambiguity.",
-    "The parser resolves providerRef from enclosing inferenceProviders, rejects shadowing, conflicting selected names, more than 32 selected providers, incompatible managed-service combinations, and compares route models and authentication with the selected provider. Provider transport and reference consistency are checked after reference resolution for both inline and shared definitions. Unselected definitions create no resources. Snapshot identity must match the service model.",
+    "The parser resolves providerRef from enclosing inferenceProviders, rejects shadowing, conflicting selected names, more than 32 providers attached to one sandbox (its inference providers, web search, and api integrations, OpenShell's limit per sandbox), incompatible managed-service combinations, and compares route models and authentication with the selected provider. Provider transport and reference consistency are checked after reference resolution for both inline and shared definitions. Unselected definitions create no resources. Snapshot identity must match the service model.",
     "The parser checks memory threshold ordering and GPU/KV budget relationships; that a recipe's GPU belongs to a hardware profile's GPU family; recipe path safety, byte-length limits, environment-map conflicts, snapshot file uniqueness, directory conflicts, and total-size overflow.",
     "Schema validation does not observe hardware, image labels, model weights, credentials, ownership, connectivity, or inference readiness. Those checks run during the relevant SDK operation."
   ]

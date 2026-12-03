@@ -98,7 +98,15 @@ pub const SECTIONS: [(&str, &str); 13] = [
 ];
 
 /// The typed inputs of an agent, shaped by Fabric's own configuration schema.
+/// Compiling and reading every agent takes them, so they are derived from the
+/// schema once.
 pub fn structured_inputs() -> Vec<Structured> {
+    static INPUTS: std::sync::LazyLock<Vec<Structured>> =
+        std::sync::LazyLock::new(agent_structured_inputs);
+    INPUTS.clone()
+}
+
+fn agent_structured_inputs() -> Vec<Structured> {
     let mut schema = nemo_fabric_core::generate_schema(nemo_fabric_core::SchemaName::Agent)
         .expect("Fabric publishes its agent configuration schema");
     // Other sections are not inputs, and some have no OpenTofu type.
@@ -157,6 +165,44 @@ pub fn compose(row: &Row) -> Result<Value, String> {
     // Fabric requires a runtime section; an omitted one sets nothing.
     if config.get(RUNTIME).is_none() {
         config[RUNTIME] = json!({});
+    }
+    Ok(config)
+}
+
+/// Fit a configuration to the adapter that runs it: `runtime.keep_state`,
+/// which the deployment asks for wherever the CLI's bundled catalog accepts
+/// it, stays only when the adapter's `descriptor` accepts it too. An image
+/// built from another Fabric revision can lack it (#14798); its agent then
+/// runs without kept state instead of being refused over a field the user
+/// never wrote.
+pub fn fit_to_adapter(config: &mut Value, descriptor: &Value) {
+    let accepts = descriptor["config"]["accepts"]
+        .as_array()
+        .is_some_and(|fields| fields.iter().any(|field| field == "runtime.keep_state"));
+    if !accepts && let Some(runtime) = config.get_mut(RUNTIME).and_then(Value::as_object_mut) {
+        runtime.remove("keep_state");
+    }
+}
+
+/// The document a row describes, fitted to its harness image's adapter. A row
+/// without a readable catalog, or whose catalog lacks the adapter, keeps the
+/// document as composed.
+pub fn compose_for_harness(row: &Row) -> Result<Value, String> {
+    let mut config = compose(row)?;
+    let descriptor = row
+        .get(HARNESS_CATALOG)
+        .and_then(|catalog| serde_json::from_str::<Value>(catalog).ok())
+        .and_then(|catalog| {
+            catalog["adapters"]
+                .as_array()?
+                .iter()
+                .find(|adapter| {
+                    adapter["descriptor"]["adapter_id"] == config["harness"]["adapter_id"]
+                })
+                .map(|adapter| adapter["descriptor"].clone())
+        });
+    if let Some(descriptor) = descriptor {
+        fit_to_adapter(&mut config, &descriptor);
     }
     Ok(config)
 }
@@ -440,6 +486,60 @@ mod tests {
             row.insert(input.field.into(), input.row_value(typed).unwrap().unwrap());
         }
         assert_eq!(compose(&row).unwrap(), config);
+    }
+
+    /// The `skills` input's JSON for a skills block as OpenTofu sends it.
+    fn skills_json(block: Value) -> Value {
+        let skills = structured_inputs()
+            .into_iter()
+            .find(|input| input.attribute == "skills")
+            .expect("skills is an input");
+        let encoded = skills.row_value(json!([block])).unwrap().unwrap();
+        serde_json::from_str(&encoded).unwrap()
+    }
+
+    /// OpenTofu sends a skills block's omitted `directories` blocks as an empty
+    /// list. Fabric reads an empty list as no external skills, and refuses one
+    /// beside `paths`, so the configuration leaves it out.
+    #[test]
+    fn a_skills_block_with_paths_and_no_directories_sends_no_directories() {
+        let block = json!({
+            "paths": ["/sandbox/skills"],
+            "directories": [],
+            "bundled": [],
+            "duplicates": null,
+            "extensions": null,
+        });
+        assert_eq!(skills_json(block), json!({"paths": ["/sandbox/skills"]}));
+    }
+
+    /// Each `directories` block sets `folder` or `skill`, and OpenTofu sends
+    /// the other as null; each entry carries only the one it sets.
+    #[test]
+    fn directories_blocks_send_each_entry_with_only_its_path() {
+        let block = json!({
+            "paths": null,
+            "directories": [
+                {"folder": "/sandbox/skills", "skill": null},
+                {"folder": null, "skill": "/sandbox/review-skill"},
+            ],
+            "bundled": [],
+            "duplicates": "reject",
+            "extensions": null,
+        });
+        let skills = skills_json(block);
+        assert_eq!(
+            skills,
+            json!({
+                "directories": [{"folder": "/sandbox/skills"}, {"skill": "/sandbox/review-skill"}],
+                "duplicates": "reject",
+            })
+        );
+        let mut config = document();
+        config["skills"] = skills;
+        if let Err(error) = serde_json::from_value::<nemo_fabric_core::FabricConfig>(config) {
+            panic!("{error}");
+        }
     }
 
     /// The digest identifies a document's content, whatever its key order.

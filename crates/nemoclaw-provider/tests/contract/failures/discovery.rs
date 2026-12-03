@@ -25,7 +25,7 @@ async fn authored_fabric_requirements_take_the_configuration_and_policy_reads_se
             format!(
                 r#"terraform {{
   required_providers {{
-    fabric = {{ source = "nvidia/fabric" }}
+    fabric = {{ source = "nvidia.github.io/nemoclaw/fabric" }}
   }}
 }}
 
@@ -90,8 +90,6 @@ output "status" {{
     assert!(output.contains("filesystem_read"), "{output}");
 }
 
-// Its managed gateway needs a local engine, which only Unix clients reach.
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires NEMOCLAW_TEST_BUNDLE; isolated Docker fixture"]
 async fn compiled_discovery_requires_the_image_runtime_metadata() {
@@ -133,7 +131,7 @@ async fn compiled_discovery_requires_the_image_runtime_metadata() {
         Some((200,serde_json::to_vec(&body).unwrap()))
     }).await;
     let mut value = serde_json::to_value(document).unwrap();
-    value["spec"]["gateway"]["engine"] = json!(fixture.endpoint);
+    value["spec"]["gateway"]["target"]["docker"]["engine"] = json!(fixture.endpoint);
     let document = Document::parse(value.to_string().as_bytes()).unwrap();
     let generations = [
         "workspace",
@@ -163,7 +161,7 @@ async fn compiled_discovery_requires_the_image_runtime_metadata() {
         .unwrap()
         .retain(|name, _| !name.ends_with("_acquired"));
     let graph = json!({
-        "terraform":{"required_providers":{"host":{"source":"nvidia/host"},"fabric":{"source":"nvidia/fabric"}}},
+        "terraform":{"required_providers":{"host":{"source":"nvidia.github.io/nemoclaw/host"},"fabric":{"source":"nvidia.github.io/nemoclaw/fabric"}}},
         "provider":{"host":{},"fabric":{}},
         "data":{
             "host_engine":compiled["data"]["host_engine"],

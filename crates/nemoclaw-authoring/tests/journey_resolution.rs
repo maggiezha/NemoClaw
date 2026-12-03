@@ -92,6 +92,9 @@ fn omitted_optional_sdk_field_stays_absent_even_when_its_scope_is_asked() {
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
         ])
         .start(&capabilities)
         .unwrap();
@@ -206,14 +209,14 @@ fn omit_guidance_keeps_supplied_sdk_values_without_asking() {
     let mut values: serde_json::Value =
         serde_saphyr::from_slice(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    values["spec"]["gateway"]["endpoint"] = json!("http://127.0.0.1:17699");
+    values["spec"]["gateway"]["target"]["docker"]["port"] = json!(17699);
     let base = PartialDocument::from_yaml(values.to_string().as_bytes()).unwrap();
     let state = JourneyDefinition::new("supplied", base)
         .ask([JourneyScope::DeploymentFields])
         .omit([
             "/metadata/name",
             "/spec/inferenceProviders/nvidia-prod/api",
-            "/spec/gateway/endpoint",
+            "/spec/gateway/target/docker/port",
         ])
         .start(&capabilities)
         .unwrap();
@@ -221,14 +224,14 @@ fn omit_guidance_keeps_supplied_sdk_values_without_asking() {
     for path in [
         "/metadata/name",
         "/spec/inferenceProviders/nvidia-prod/api",
-        "/spec/gateway/endpoint",
+        "/spec/gateway/target/docker/port",
     ] {
         assert!(resolution.question(path).is_none(), "{path} was asked");
         assert!(!resolution.omitted().contains(&path.to_owned()), "{path}");
     }
     assert_eq!(
-        state.values().pointer("/spec/gateway/endpoint"),
-        Some(&json!("http://127.0.0.1:17699"))
+        state.values().pointer("/spec/gateway/target/docker/port"),
+        Some(&json!(17699))
     );
     assert_eq!(
         state.values().pointer("/metadata/name"),
@@ -272,6 +275,9 @@ fn omit_guidance_keeps_valid_supplied_adapter_settings_and_asks_the_rest() {
     let state = JourneyDefinition::new("supplied-settings", base)
         .omit([
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
         ])
         .omit([JourneyScope::ActiveAdapterSettings])
@@ -324,12 +330,15 @@ fn omit_guidance_reports_the_supplied_values_it_kept_without_asking() {
             .unwrap();
     values["spec"]["sandboxes"]["assistant"]["harness"]["settings"] =
         json!({"startup_timeout_seconds": 45});
-    values["spec"]["gateway"]["networkCIDR"] = json!("172.30.77.0/24");
+    values["spec"]["gateway"]["target"]["docker"]["networkCIDR"] = json!("172.30.77.0/24");
     let base = PartialDocument::from_yaml(values.to_string().as_bytes()).unwrap();
     let resolution = JourneyDefinition::new("kept", base)
         .ask([JourneyScope::DeploymentFields])
         .omit([JourneyScope::ActiveAdapterSettings])
-        .omit(["/spec/gateway/endpoint", "/spec/gateway/networkCIDR"])
+        .omit([
+            "/spec/gateway/target/docker/port",
+            "/spec/gateway/target/docker/networkCIDR",
+        ])
         .start(&capabilities)
         .unwrap()
         .resolve(&capabilities)
@@ -340,7 +349,7 @@ fn omit_guidance_reports_the_supplied_values_it_kept_without_asking() {
         resolution.kept(),
         [
             (
-                "/spec/gateway/networkCIDR".to_owned(),
+                "/spec/gateway/target/docker/networkCIDR".to_owned(),
                 json!("172.30.77.0/24")
             ),
             (
@@ -352,7 +361,7 @@ fn omit_guidance_reports_the_supplied_values_it_kept_without_asking() {
     assert!(
         resolution
             .omitted()
-            .contains(&"/spec/gateway/endpoint".to_owned())
+            .contains(&"/spec/gateway/target/docker/port".to_owned())
     );
 }
 
@@ -694,12 +703,13 @@ fn invalid_optional_sdk_leaf_can_be_omitted_without_guidance() {
     let mut values: serde_json::Value =
         serde_saphyr::from_slice(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    values["spec"]["gateway"]["runtime"]["provider"] = json!("unsupported");
+    // The port must be from 1024 through 65535.
+    values["spec"]["gateway"]["target"]["docker"]["port"] = json!(80);
     let base = PartialDocument::from_yaml(values.to_string().as_bytes()).unwrap();
     let mut state = JourneyDefinition::new("repair-optional", base)
         .start(&capabilities)
         .unwrap();
-    let path = "/spec/gateway/runtime/provider";
+    let path = "/spec/gateway/target/docker/port";
     let question = state
         .resolve(&capabilities)
         .unwrap()
@@ -925,8 +935,8 @@ fn conditional_native_journey(model: bool) -> (Capabilities, nemoclaw_authoring:
         });
     } else {
         adapter.descriptor["config"]["schema"] = json!({"type":"object","required":["workflow"]});
-        base["spec"]["sandboxes"]["assistant"]["harness"]["config"] =
-            json!({"workflow":{"target_id":"fixture.target","settings":{}}});
+        base["spec"]["sandboxes"]["assistant"]["agent"]["workflow"] =
+            json!({"target_id":"fixture.target","settings":{}});
         catalog.targets = vec![json!({"descriptor":{
             "type":"workflow", "id":"fixture.target", "adapter_id":"fixture.conditional",
             "spec":{"settings_schema":conditional_settings_schema()}
@@ -1345,9 +1355,10 @@ fn conditional_native_model_settings_survive_a_model_change_and_sdk_roundtrip() 
 #[test]
 fn sparse_journey_asks_existing_deployment_fields_and_checks_complete_sdk_edits() {
     let capabilities = Capabilities::available();
-    let base =
-        PartialDocument::from_yaml(include_bytes!("../../../examples/spark/remote-vllm.yaml"))
-            .unwrap();
+    let base = PartialDocument::from_yaml(include_bytes!(
+        "../../../examples/platforms/podman/vllm/remote/dgx-spark/remote-vllm.yaml"
+    ))
+    .unwrap();
     let mut state = JourneyDefinition::new("deployment", base)
         .ask([JourneyScope::DeploymentFields])
         .start(&capabilities)
@@ -1368,6 +1379,31 @@ fn sparse_journey_asks_existing_deployment_fields_and_checks_complete_sdk_edits(
             .unwrap()
             .question(path)
             .is_none()
+    );
+}
+
+/// NOOA runs a workflow target, so onboarding offers the targets its image registers.
+#[test]
+fn a_nooa_journey_offers_the_workflow_targets_its_image_registers() {
+    let capabilities = Capabilities::available();
+    let mut partial: serde_json::Value =
+        serde_saphyr::from_slice(include_bytes!("fixtures/minimum-inline.yaml")).unwrap();
+    partial["spec"]["sandboxes"]["assistant"]["harness"]["kind"] = json!("nvidia.fabric.nooa");
+    let state = JourneyDefinition::new(
+        "nooa-target",
+        PartialDocument::from_yaml(partial.to_string().as_bytes()).unwrap(),
+    )
+    .ask([JourneyScope::NativeSettings])
+    .start(&capabilities)
+    .unwrap();
+    let resolved = state.resolve(&capabilities).unwrap();
+    let question = resolved.question("workflow:/target_id").unwrap();
+    assert_eq!(
+        question.choices(),
+        [
+            json!("nvidia.nooa.arc-solver"),
+            json!("nvidia.nooa.coding-agent")
+        ]
     );
 }
 
@@ -1422,7 +1458,7 @@ fn sparse_journey_uses_workflow_and_model_owner_schemas() {
     assert_eq!(
         sparse
             .values()
-            .pointer("/spec/sandboxes/assistant/harness/config/workflow/settings/region"),
+            .pointer("/spec/sandboxes/assistant/agent/workflow/settings/region"),
         Some(&json!("west"))
     );
     let mut base: serde_json::Value =
@@ -1662,7 +1698,7 @@ fn invalid_native_settings_block_review_without_native_prompt_guidance() {
 }
 
 #[test]
-fn discovered_models_extend_the_current_route_question_without_restricting_custom_answers() {
+fn discovered_models_narrow_a_vendor_menu_without_restricting_custom_answers() {
     use nemoclaw_authoring::inference_request_for_document;
     use nemoclaw_sdk::{
         discovery::{DiscoveryObservation, DiscoveryQuery, ObservationStatus},
@@ -1693,7 +1729,10 @@ fn discovered_models_extend_the_current_route_question_without_restricting_custo
             source: "fixture".into(),
             reachable: Some(true),
             authentication: AuthenticationStatus::Accepted,
-            models: vec!["vendor/discovered-model".into()],
+            models: vec![
+                "nvidia/nemotron-3-ultra-550b-a55b".into(),
+                "vendor/discovered-model".into(),
+            ],
             api_verified: false,
         })
     };
@@ -1706,10 +1745,11 @@ fn discovered_models_extend_the_current_route_question_without_restricting_custo
         .resolve_with_observations(&capabilities, &observations)
         .unwrap();
     let question = discovered.question(model).unwrap();
-    assert!(
-        question
-            .choices()
-            .contains(&json!("vendor/discovered-model"))
+    // The example's NVIDIA endpoint is a vendor with recommendations: only
+    // those the endpoint lists are offered, never the rest of its catalog.
+    assert_eq!(
+        question.choices(),
+        [json!("nvidia/nemotron-3-ultra-550b-a55b")]
     );
     assert!(question.allows_custom_answer());
     assert_eq!(question.kind(), JourneyQuestionKind::InferenceModel);
@@ -1730,33 +1770,40 @@ fn discovered_models_extend_the_current_route_question_without_restricting_custo
             .allows_custom_answer()
     );
     // A catalog read for another endpoint does not describe this route.
+    let offline = state
+        .resolve(&capabilities)
+        .unwrap()
+        .question(model)
+        .unwrap()
+        .choices()
+        .to_vec();
     let mut other = request.clone();
     other.endpoint = "https://other.example/v1".into();
     let stale = DiscoveryObservations::new().with(
         DiscoveryQuery::Inference(other),
         catalog(ObservationStatus::Available),
     );
-    assert!(
-        !state
+    assert_eq!(
+        state
             .resolve_with_observations(&capabilities, &stale)
             .unwrap()
             .question(model)
             .unwrap()
-            .choices()
-            .contains(&json!("vendor/discovered-model"))
+            .choices(),
+        offline
     );
     let unknown = DiscoveryObservations::new().with(
         DiscoveryQuery::Inference(request),
         catalog(ObservationStatus::Unknown),
     );
-    assert!(
-        !state
+    assert_eq!(
+        state
             .resolve_with_observations(&capabilities, &unknown)
             .unwrap()
             .question(model)
             .unwrap()
-            .choices()
-            .contains(&json!("vendor/discovered-model"))
+            .choices(),
+        offline
     );
     state
         .answer(&capabilities, model, Some(json!("private/custom")))
@@ -1768,23 +1815,114 @@ fn discovered_models_extend_the_current_route_question_without_restricting_custo
 }
 
 #[test]
-fn runtime_question_uses_finite_sdk_schema_choices() {
+fn target_question_offers_the_sdk_schema_targets_in_order() {
     let capabilities = Capabilities::available();
     let base =
         PartialDocument::from_yaml(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    let state = JourneyDefinition::new("runtime", base)
-        .ask(["/spec/gateway/runtime/provider"])
+    let state = JourneyDefinition::new("target", base)
+        .ask(["/spec/gateway/target"])
         .start(&capabilities)
         .unwrap();
     let question = state
         .resolve(&capabilities)
         .unwrap()
-        .question("/spec/gateway/runtime/provider")
+        .question("/spec/gateway/target")
         .unwrap()
         .clone();
-    assert!(question.choices().contains(&json!("docker")));
-    assert!(question.choices().contains(&json!("podman")));
+    assert_eq!(
+        question.choices(),
+        [
+            json!("docker"),
+            json!("podman"),
+            json!("kubernetes"),
+            json!("openshift")
+        ]
+    );
+    // The template's `target: {docker: {}}` is answered by its key.
+    assert_eq!(question.suggestion(), Some(&json!("docker")));
+}
+
+#[test]
+fn an_external_gateway_offers_the_same_targets() {
+    let capabilities = Capabilities::available();
+    let base =
+        PartialDocument::from_yaml(include_bytes!("../../../examples/agents/fabric-pi.yaml"))
+            .unwrap();
+    let mut state = JourneyDefinition::new("target", base)
+        .ask(["/spec/gateway/target"])
+        .start(&capabilities)
+        .unwrap();
+    let question = state
+        .resolve(&capabilities)
+        .unwrap()
+        .question("/spec/gateway/target")
+        .unwrap()
+        .clone();
+    assert_eq!(
+        question.choices(),
+        [
+            json!("docker"),
+            json!("podman"),
+            json!("kubernetes"),
+            json!("openshift")
+        ]
+    );
+    assert_eq!(question.suggestion(), Some(&json!("docker")));
+    state
+        .answer(
+            &capabilities,
+            "/spec/gateway/target",
+            Some(json!("openshift")),
+        )
+        .unwrap();
+    assert_eq!(
+        state.values().pointer("/spec/gateway/target"),
+        Some(&json!({"openshift": {}}))
+    );
+}
+
+#[test]
+fn choosing_the_same_target_keeps_its_settings_and_another_drops_them() {
+    let capabilities = Capabilities::available();
+    let mut values: serde_json::Value =
+        serde_saphyr::from_slice(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
+            .unwrap();
+    values["spec"]["gateway"]["target"] =
+        json!({"docker": {"port": 17699, "networkCIDR": "172.30.77.0/24"}});
+    let base = PartialDocument::from_yaml(values.to_string().as_bytes()).unwrap();
+    let mut state = JourneyDefinition::new("target", base)
+        .ask(["/spec/gateway/target"])
+        .start(&capabilities)
+        .unwrap();
+    let target = "/spec/gateway/target";
+    state
+        .answer(&capabilities, target, Some(json!("docker")))
+        .unwrap();
+    assert_eq!(
+        state.values().pointer(target),
+        Some(&json!({"docker": {"port": 17699, "networkCIDR": "172.30.77.0/24"}}))
+    );
+    // Revisiting the answered question offers the same choices.
+    state
+        .answer(&capabilities, target, Some(json!("kubernetes")))
+        .unwrap();
+    assert_eq!(
+        state.values().pointer(target),
+        Some(&json!({"kubernetes": {}}))
+    );
+    // The cluster's required settings are asked next.
+    assert!(
+        state
+            .resolve(&capabilities)
+            .unwrap()
+            .question("/spec/gateway/target/kubernetes/namespace")
+            .is_some()
+    );
+    state
+        .answer(&capabilities, target, Some(json!("docker")))
+        .unwrap();
+    assert_eq!(state.values().pointer(target), Some(&json!({"docker": {}})));
 }
 
 #[test]
@@ -1793,8 +1931,8 @@ fn choosing_podman_updates_the_matching_managed_gateway_default() {
     let base =
         PartialDocument::from_yaml(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    let mut state = JourneyDefinition::new("runtime", base)
-        .ask(["/spec/gateway/runtime/provider"])
+    let mut state = JourneyDefinition::new("target", base)
+        .ask(["/spec/gateway/target"])
         .start(&capabilities)
         .unwrap();
     let podman = "unix:///run/user/501/podman/podman.sock";
@@ -1803,15 +1941,11 @@ fn choosing_podman_updates_the_matching_managed_gateway_default() {
         &[(podman, nemoclaw_sdk::config::ComputeDriver::Podman)],
     );
     state
-        .answer(
-            &capabilities,
-            "/spec/gateway/runtime/provider",
-            Some(json!("podman")),
-        )
+        .answer(&capabilities, "/spec/gateway/target", Some(json!("podman")))
         .unwrap();
     assert_eq!(
-        state.values().pointer("/spec/gateway/engine"),
-        Some(&json!(podman))
+        state.values().pointer("/spec/gateway/target"),
+        Some(&json!({"podman": {"engine": podman}}))
     );
     assert!(
         state
@@ -1830,25 +1964,25 @@ fn a_runtime_no_local_engine_answered_for_gets_no_guessed_engine() {
     let base =
         PartialDocument::from_yaml(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    let mut state = JourneyDefinition::new("runtime", base)
-        .ask(["/spec/gateway/runtime/provider"])
+    let mut state = JourneyDefinition::new("target", base)
+        .ask(["/spec/gateway/target"])
         .start(&capabilities)
         .unwrap();
     let docker = "unix:///home/me/.colima/docker.sock";
     crate::support::found_local_engines(&mut state, &[(docker, ComputeDriver::Docker)]);
-    let runtime = "/spec/gateway/runtime/provider";
+    let target = "/spec/gateway/target";
     state
-        .answer(&capabilities, runtime, Some(json!("docker")))
+        .answer(&capabilities, target, Some(json!("docker")))
         .unwrap();
     assert_eq!(
-        state.values().pointer("/spec/gateway/engine"),
+        state.values().pointer("/spec/gateway/target/docker/engine"),
         Some(&json!(docker))
     );
     // Only Docker answered: Podman gets no engine, not Docker's.
     state
-        .answer(&capabilities, runtime, Some(json!("podman")))
+        .answer(&capabilities, target, Some(json!("podman")))
         .unwrap();
-    assert_eq!(state.values().pointer("/spec/gateway/engine"), None);
+    assert_eq!(state.values().pointer(target), Some(&json!({"podman": {}})));
 }
 
 /// A journey whose machine was asked about its engines and answered only for Docker.
@@ -1859,7 +1993,7 @@ fn docker_only_journey(
     let base =
         PartialDocument::from_yaml(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    let mut state = JourneyDefinition::new("runtime", base)
+    let mut state = JourneyDefinition::new("target", base)
         .ask(ask.iter().copied())
         .start(capabilities)
         .unwrap();
@@ -1888,20 +2022,13 @@ fn first_target_reason(
 #[test]
 fn a_runtime_no_local_engine_answered_for_is_reported_first() {
     let capabilities = Capabilities::available();
-    let (mut state, observations) =
-        docker_only_journey(&capabilities, &["/spec/gateway/runtime/provider"]);
+    let (mut state, observations) = docker_only_journey(&capabilities, &["/spec/gateway/target"]);
     state
-        .answer(
-            &capabilities,
-            "/spec/gateway/runtime/provider",
-            Some(json!("podman")),
-        )
+        .answer(&capabilities, "/spec/gateway/target", Some(json!("podman")))
         .unwrap();
     assert_eq!(
         first_target_reason(&state, &capabilities, &observations).as_deref(),
-        Some(
-            "No podman engine answered on this machine. Start it, or set spec.gateway.engine to its socket."
-        )
+        Some(NO_ENGINE_REASON)
     );
 }
 
@@ -1911,7 +2038,7 @@ fn accept_suggestion(
     capabilities: &Capabilities,
     observations: &DiscoveryObservations,
     id: &str,
-) {
+) -> Result<(), nemoclaw_authoring::Diagnostics> {
     let suggestion = state
         .resolve_with_observations(capabilities, observations)
         .unwrap()
@@ -1919,29 +2046,24 @@ fn accept_suggestion(
         .unwrap()
         .suggestion()
         .cloned();
-    state.answer(capabilities, id, suggestion).unwrap();
+    state.answer(capabilities, id, suggestion)
 }
 
 #[test]
 fn accepting_suggestions_never_points_a_runtime_without_a_local_engine_at_dockers_socket() {
     let capabilities = Capabilities::available();
-    let engine = "/spec/gateway/engine";
+    let engine = "/spec/gateway/target/podman/engine";
     let (mut state, observations) =
-        docker_only_journey(&capabilities, &["/spec/gateway/runtime/provider", engine]);
+        docker_only_journey(&capabilities, &["/spec/gateway/target", engine]);
     state
-        .answer(
-            &capabilities,
-            "/spec/gateway/runtime/provider",
-            Some(json!("podman")),
-        )
+        .answer(&capabilities, "/spec/gateway/target", Some(json!("podman")))
         .unwrap();
-    accept_suggestion(&mut state, &capabilities, &observations, engine);
+    // Podman requires its socket, and nothing is suggested for it.
+    assert!(accept_suggestion(&mut state, &capabilities, &observations, engine).is_err());
     assert_eq!(state.values().pointer(engine), None);
     assert_eq!(
         first_target_reason(&state, &capabilities, &observations).as_deref(),
-        Some(
-            "No podman engine answered on this machine. Start it, or set spec.gateway.engine to its socket."
-        )
+        Some(NO_ENGINE_REASON)
     );
 }
 
@@ -1951,15 +2073,16 @@ fn a_machine_that_was_never_asked_keeps_the_default_engine_suggestion() {
     let base =
         PartialDocument::from_yaml(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    let state = JourneyDefinition::new("runtime", base)
-        .ask(["/spec/gateway/engine"])
+    let engine = "/spec/gateway/target/docker/engine";
+    let state = JourneyDefinition::new("target", base)
+        .ask([engine])
         .start(&capabilities)
         .unwrap();
     assert_eq!(
         state
             .resolve_with_observations(&capabilities, &DiscoveryObservations::new())
             .unwrap()
-            .question("/spec/gateway/engine")
+            .question(engine)
             .unwrap()
             .suggestion(),
         Some(&json!("unix:///var/run/docker.sock"))
@@ -1969,21 +2092,16 @@ fn a_machine_that_was_never_asked_keeps_the_default_engine_suggestion() {
 #[test]
 fn an_explicit_gateway_engine_is_not_reported_as_missing() {
     let capabilities = Capabilities::available();
-    let (mut state, observations) = docker_only_journey(
-        &capabilities,
-        &["/spec/gateway/runtime/provider", "/spec/gateway/engine"],
-    );
+    let engine = "/spec/gateway/target/podman/engine";
+    let (mut state, observations) =
+        docker_only_journey(&capabilities, &["/spec/gateway/target", engine]);
     state
-        .answer(
-            &capabilities,
-            "/spec/gateway/runtime/provider",
-            Some(json!("podman")),
-        )
+        .answer(&capabilities, "/spec/gateway/target", Some(json!("podman")))
         .unwrap();
     state
         .answer(
             &capabilities,
-            "/spec/gateway/engine",
+            engine,
             Some(json!("unix:///srv/podman.sock")),
         )
         .unwrap();
@@ -2244,13 +2362,13 @@ fn delegation_accepts_when_a_credential_was_never_observed() {
 }
 
 #[test]
-fn credential_availability_names_each_observed_state_without_blocking_delegation() {
+fn credential_availability_neither_blocks_delegation_nor_becomes_a_note() {
     use nemoclaw_sdk::discovery::ObservationStatus;
     let capabilities = Capabilities::available();
-    for (status, says, plan_guidance) in [
-        (ObservationStatus::Available, "is set", false),
-        (ObservationStatus::Unavailable, "is not set", true),
-        (ObservationStatus::Unknown, "could not be read", true),
+    for status in [
+        ObservationStatus::Available,
+        ObservationStatus::Unavailable,
+        ObservationStatus::Unknown,
     ] {
         let mut facts = delegation_facts(&capabilities);
         facts.credentials[0].status = status;
@@ -2261,30 +2379,10 @@ fn credential_availability_names_each_observed_state_without_blocking_delegation
             .resolve_with_observations(&capabilities, &facts.observations())
             .unwrap();
         let reference = &facts.credentials[0].reference;
-        let notes = resolution.credentials();
-        assert_eq!(notes.iter().any(|note| note.is_missing()), plan_guidance);
-        let note = notes
-            .iter()
-            .map(|note| note.text())
-            .collect::<Vec<_>>()
-            .join(" ");
-        assert!(note.contains(&format!("{reference} {says}")), "{note}");
-        assert_eq!(
-            note.contains(&format!("export {reference}=...")),
-            plan_guidance,
-            "{note}"
-        );
-        assert_eq!(
-            note.contains("https://build.nvidia.com/settings/api-keys"),
-            plan_guidance,
-            "{note}"
-        );
-        assert!(!note.contains("non-interactive"), "{note}");
-        assert!(!note.contains("PRIVATE_SENTINEL"));
-        assert!(
-            !resolution.information().join(" ").contains(reference),
-            "credential availability is not a note for every question"
-        );
+        let notes = [resolution.information(), resolution.warnings()].concat();
+        let notes = notes.join(" ");
+        assert!(!notes.contains(reference), "{notes}");
+        assert!(!notes.contains("PRIVATE_SENTINEL"), "{notes}");
     }
 }
 
@@ -2297,7 +2395,6 @@ fn a_credential_never_checked_says_nothing_about_its_availability() {
         .state
         .resolve_with_observations(&capabilities, &facts.observations())
         .unwrap();
-    assert!(resolution.credentials().is_empty());
     assert!(resolution.information().is_empty());
 }
 
@@ -2360,8 +2457,10 @@ fn missing_catalog_key_keeps_curated_suggestions_without_allowing_delegation() {
 #[test]
 fn delegation_is_refused_for_a_route_backed_by_a_managed_service() {
     let capabilities = Capabilities::available();
-    let base = PartialDocument::from_yaml(include_bytes!("../../../examples/managed-ollama.yaml"))
-        .unwrap();
+    let base = PartialDocument::from_yaml(include_bytes!(
+        "../../../examples/platforms/docker/ollama/dgx-spark/managed-ollama.yaml"
+    ))
+    .unwrap();
     let mut state = JourneyDefinition::new("delegate", base)
         .ask(["/spec/sandboxes/assistant/harness/kind"])
         .start(&capabilities)
@@ -2418,7 +2517,7 @@ fn delegation_is_refused_before_a_harness_is_accepted() {
 fn sparse_journey_visits_each_route_and_keeps_its_model_answers_separate() {
     let capabilities = Capabilities::available();
     let base = PartialDocument::from_yaml(include_bytes!(
-        "../../../examples/spark/local-and-hosted.yaml"
+        "../../../examples/platforms/docker/vllm/dgx-spark/local-and-hosted.yaml"
     ))
     .unwrap();
     let mut state = JourneyDefinition::new("routes", base)
@@ -2433,6 +2532,9 @@ fn sparse_journey_visits_each_route_and_keeps_its_model_answers_separate() {
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
         ])
         .start(&capabilities)
         .unwrap();
@@ -2499,7 +2601,7 @@ fn sparse_journey_visits_each_route_and_keeps_its_model_answers_separate() {
 fn referenced_inference_routes_are_selected_and_edited_through_the_same_journey() {
     let capabilities = Capabilities::available();
     let mut document = nemoclaw_sdk::config::Document::parse(
-        &include_bytes!("../../../examples/multiple-providers.yaml")[..],
+        &include_bytes!("../../../examples/features/multiple-providers.yaml")[..],
     )
     .unwrap();
     document
@@ -2577,7 +2679,7 @@ fn referenced_inference_routes_are_selected_and_edited_through_the_same_journey(
 fn referenced_harness_settings_are_owned_by_the_referenced_definition() {
     let capabilities = Capabilities::available();
     let mut document = nemoclaw_sdk::config::Document::parse(
-        &include_bytes!("../../../examples/multiple-models.yaml")[..],
+        &include_bytes!("../../../examples/features/multiple-models.yaml")[..],
     )
     .unwrap();
     document
@@ -2617,7 +2719,7 @@ fn referenced_harness_settings_are_owned_by_the_referenced_definition() {
 fn revisiting_a_referenced_harness_choice_does_not_create_an_inline_harness() {
     let capabilities = Capabilities::available();
     let mut document = nemoclaw_sdk::config::Document::parse(
-        &include_bytes!("../../../examples/multiple-models.yaml")[..],
+        &include_bytes!("../../../examples/features/multiple-models.yaml")[..],
     )
     .unwrap();
     document
@@ -2653,7 +2755,7 @@ fn revisiting_a_referenced_harness_choice_does_not_create_an_inline_harness() {
 fn referenced_model_settings_are_written_to_the_selected_route() {
     let capabilities = Capabilities::available();
     let mut document = nemoclaw_sdk::config::Document::parse(
-        &include_bytes!("../../../examples/multiple-models.yaml")[..],
+        &include_bytes!("../../../examples/features/multiple-models.yaml")[..],
     )
     .unwrap();
     document
@@ -2698,7 +2800,7 @@ fn referenced_model_settings_are_written_to_the_selected_route() {
 }
 
 #[test]
-fn referenced_workflow_answers_keep_the_named_harness_as_the_owner() {
+fn workflow_answers_belong_to_the_agent_when_the_harness_is_referenced() {
     let mut catalog = FabricCatalog::bundled();
     let mut adapter = catalog.adapters[0].clone();
     adapter.descriptor["adapter_id"] = json!("fixture.workflow-owner");
@@ -2711,7 +2813,7 @@ fn referenced_workflow_answers_keep_the_named_harness_as_the_owner() {
     },"provenance":[]})];
     let capabilities = Capabilities::from_catalog(&catalog);
     let mut document = nemoclaw_sdk::config::Document::parse(
-        &include_bytes!("../../../examples/multiple-models.yaml")[..],
+        &include_bytes!("../../../examples/features/multiple-models.yaml")[..],
     )
     .unwrap();
     document
@@ -2739,8 +2841,15 @@ fn referenced_workflow_answers_keep_the_named_harness_as_the_owner() {
     assert_eq!(
         state
             .values()
-            .pointer("/spec/harnesses/assistant/config/workflow/target_id"),
+            .pointer("/spec/sandboxes/researcher/agent/workflow/target_id"),
         Some(&json!("fixture.target"))
+    );
+    assert!(
+        state
+            .values()
+            .pointer("/spec/harnesses/assistant/workflow")
+            .is_none(),
+        "the shared harness definition must not receive one agent's workflow"
     );
     assert!(
         state
@@ -2753,7 +2862,7 @@ fn referenced_workflow_answers_keep_the_named_harness_as_the_owner() {
 #[test]
 fn omitting_an_implicit_api_keeps_the_sdk_default_without_writing_an_override() {
     let capabilities = Capabilities::available();
-    let bytes = include_bytes!("../../../examples/explicit-policy.yaml");
+    let bytes = include_bytes!("../../../examples/features/explicit-policy.yaml");
     let original = nemoclaw_sdk::config::Document::parse(&bytes[..]).unwrap();
     let base = PartialDocument::from_yaml(bytes).unwrap();
     let mut state = JourneyDefinition::new("implicit-api", base)
@@ -2785,8 +2894,10 @@ fn omitting_an_implicit_api_keeps_the_sdk_default_without_writing_an_override() 
 #[test]
 fn absent_optional_adapter_settings_remain_unsupplied_until_answered() {
     let capabilities = Capabilities::available();
-    let base = PartialDocument::from_yaml(include_bytes!("../../../examples/explicit-policy.yaml"))
-        .unwrap();
+    let base = PartialDocument::from_yaml(include_bytes!(
+        "../../../examples/features/explicit-policy.yaml"
+    ))
+    .unwrap();
     let mut state = JourneyDefinition::new("optional-adapter", base)
         .ask([JourneyScope::ActiveAdapterSettings])
         .start(&capabilities)
@@ -2840,7 +2951,7 @@ fn editing_a_route_model_preserves_explicit_credential_references() {
 fn route_preset_changes_only_the_selected_external_provider() {
     let capabilities = Capabilities::available();
     let base = PartialDocument::from_yaml(include_bytes!(
-        "../../../examples/spark/local-and-hosted.yaml"
+        "../../../examples/platforms/docker/vllm/dgx-spark/local-and-hosted.yaml"
     ))
     .unwrap();
     let mut state = JourneyDefinition::new("route-presets", base)
@@ -3030,7 +3141,7 @@ fn existing_onboarding_fields_resolve_and_materialize_without_a_draft() {
     let fields = [
         "/metadata/name",
         "/spec/sandboxes/assistant/harness/kind",
-        "/spec/gateway/runtime/provider",
+        "/spec/gateway/target",
         "/spec/inferenceProviders/nvidia-prod/provider",
         "/spec/inferenceProviders/nvidia-prod/api",
         "/spec/sandboxes/assistant/agent/inference/routes/0/overrides/model",
@@ -3045,6 +3156,9 @@ fn existing_onboarding_fields_resolve_and_materialize_without_a_draft() {
         "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
         "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
         "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+        "adapter:nvidia.fabric.openclaw:/agents",
+        "adapter:nvidia.fabric.openclaw:/plugins",
+        "adapter:nvidia.fabric.openclaw:/tools",
     ]);
     let mut state = definition.start(&capabilities).unwrap();
     assert!(
@@ -3142,6 +3256,9 @@ fn inference_preset_updates_sparse_values_and_reopens_dependent_answers() {
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
         ])
         .start(&capabilities)
         .unwrap();
@@ -3456,7 +3573,7 @@ fn changing_inference_api_reopens_the_accepted_model_but_keeps_identity() {
 fn changing_the_second_provider_api_reopens_its_route_model() {
     let capabilities = Capabilities::available();
     let base = PartialDocument::from_yaml(include_bytes!(
-        "../../../examples/spark/local-and-hosted.yaml"
+        "../../../examples/platforms/docker/vllm/dgx-spark/local-and-hosted.yaml"
     ))
     .unwrap();
     let mut state = JourneyDefinition::new("second-provider-api", base)
@@ -3504,6 +3621,9 @@ fn optional_sdk_question_can_be_deliberately_omitted() {
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
         ])
         .start(&capabilities)
         .unwrap();
@@ -3698,6 +3818,9 @@ fn fully_supplied_express_definition_has_no_current_questions() {
         "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
         "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
         "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+        "adapter:nvidia.fabric.openclaw:/agents",
+        "adapter:nvidia.fabric.openclaw:/plugins",
+        "adapter:nvidia.fabric.openclaw:/tools",
     ]);
 
     let resolved = definition
@@ -3751,6 +3874,9 @@ fn supplied_template_can_finish_a_guided_journey_through_one_resolver() {
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
         ]);
     let mut state = definition.start(&capabilities).unwrap();
     assert_eq!(state.resolve(&capabilities).unwrap().questions().len(), 2);
@@ -3885,6 +4011,9 @@ fn external_gateway_choice_reveals_its_required_endpoint() {
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
         ])
         .start(&capabilities)
         .unwrap();
@@ -4067,13 +4196,13 @@ fn switching_gateway_management_drops_fields_from_the_previous_branch() {
     let mut values: serde_json::Value =
         serde_saphyr::from_slice(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    // `networkCIDR` is defined only for managed gateways; `engine` is defined
-    // for both forms.
-    values["spec"]["gateway"]["networkCIDR"] = json!("10.200.0.0/24");
+    // A target's `networkCIDR` is defined only for managed gateways; its
+    // `engine` is defined for both forms.
+    values["spec"]["gateway"]["target"] = json!({"podman": {"networkCIDR": "10.200.0.0/24"}});
     let base = PartialDocument::from_yaml(values.to_string().as_bytes()).unwrap();
     let capabilities = Capabilities::available();
     let mut journey = JourneyDefinition::new("switch-gateway", base)
-        .ask(["/spec/gateway/runtime/provider", "/spec/gateway/management"])
+        .ask(["/spec/gateway/target", "/spec/gateway/management"])
         .omit([
             "adapter:nvidia.fabric.openclaw:/agent_id",
             "adapter:nvidia.fabric.openclaw:/channel_config",
@@ -4084,6 +4213,9 @@ fn switching_gateway_management_drops_fields_from_the_previous_branch() {
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
         ])
         .start(&capabilities)
         .unwrap();
@@ -4096,15 +4228,11 @@ fn switching_gateway_management_drops_fields_from_the_previous_branch() {
         )],
     );
     journey
-        .answer(
-            &capabilities,
-            "/spec/gateway/runtime/provider",
-            Some(json!("podman")),
-        )
+        .answer(&capabilities, "/spec/gateway/target", Some(json!("podman")))
         .unwrap();
     assert_eq!(
-        journey.values().pointer("/spec/gateway/engine"),
-        Some(&podman)
+        journey.values().pointer("/spec/gateway/target"),
+        Some(&json!({"podman": {"networkCIDR": "10.200.0.0/24", "engine": podman}}))
     );
     journey
         .answer(
@@ -4113,10 +4241,9 @@ fn switching_gateway_management_drops_fields_from_the_previous_branch() {
             Some(json!("external")),
         )
         .unwrap();
-    assert_eq!(journey.values().pointer("/spec/gateway/networkCIDR"), None);
     assert_eq!(
-        journey.values().pointer("/spec/gateway/engine"),
-        Some(&podman)
+        journey.values().pointer("/spec/gateway/target"),
+        Some(&json!({"podman": {"engine": podman}}))
     );
     journey
         .answer(
@@ -4140,7 +4267,9 @@ fn switching_gateway_management_drops_fields_from_the_previous_branch() {
         )
         .unwrap();
     assert_eq!(
-        journey.values().pointer("/spec/gateway/engine"),
+        journey
+            .values()
+            .pointer("/spec/gateway/target/podman/engine"),
         Some(&podman)
     );
     assert!(journey.resolve(&capabilities).is_ok());
@@ -4299,6 +4428,9 @@ fn minimally_supplied_inline_envelope_materializes_through_one_resolver() {
             "adapter:nvidia.fabric.openclaw:/read_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/shutdown_timeout_seconds",
             "adapter:nvidia.fabric.openclaw:/startup_timeout_seconds",
+            "adapter:nvidia.fabric.openclaw:/agents",
+            "adapter:nvidia.fabric.openclaw:/plugins",
+            "adapter:nvidia.fabric.openclaw:/tools",
         ])
         .start(&capabilities)
         .unwrap();
@@ -4312,6 +4444,10 @@ fn minimally_supplied_inline_envelope_materializes_through_one_resolver() {
         (
             "/spec/sandboxes/assistant/harness/kind",
             json!("nvidia.fabric.openclaw"),
+        ),
+        (
+            "/spec/sandboxes/assistant/image/ref",
+            json!(format!("nc-fabric@sha256:{}", "0".repeat(64))),
         ),
         ("/spec/sandboxes/assistant/agent/name", json!("primary")),
         (
@@ -4342,17 +4478,18 @@ fn minimally_supplied_inline_envelope_materializes_through_one_resolver() {
     );
 }
 
-const NO_ENGINE_REASON: &str = "No podman engine answered on this machine. Start it, or set spec.gateway.engine to its socket.";
+const NO_ENGINE_REASON: &str = "No podman engine answered on this machine. Start it, or set spec.gateway.target.podman.engine to its socket.";
 
 fn engine_note(
     state: &nemoclaw_authoring::JourneyState,
     capabilities: &Capabilities,
     observations: &DiscoveryObservations,
+    engine: &str,
 ) -> Option<String> {
     state
         .resolve_with_observations(capabilities, observations)
         .unwrap()
-        .question("/spec/gateway/engine")
+        .question(engine)
         .expect("the engine question is asked")
         .note()
         .map(str::to_owned)
@@ -4361,15 +4498,11 @@ fn engine_note(
 #[test]
 fn the_engine_question_states_why_a_runtime_without_a_local_engine_has_no_suggestion() {
     let capabilities = Capabilities::available();
-    let engine = "/spec/gateway/engine";
+    let engine = "/spec/gateway/target/podman/engine";
     let (mut state, observations) =
-        docker_only_journey(&capabilities, &["/spec/gateway/runtime/provider", engine]);
+        docker_only_journey(&capabilities, &["/spec/gateway/target", engine]);
     state
-        .answer(
-            &capabilities,
-            "/spec/gateway/runtime/provider",
-            Some(json!("podman")),
-        )
+        .answer(&capabilities, "/spec/gateway/target", Some(json!("podman")))
         .unwrap();
     let resolution = state
         .resolve_with_observations(&capabilities, &observations)
@@ -4382,15 +4515,11 @@ fn the_engine_question_states_why_a_runtime_without_a_local_engine_has_no_sugges
 #[test]
 fn the_engine_question_has_no_note_when_an_engine_answered() {
     let capabilities = Capabilities::available();
-    let engine = "/spec/gateway/engine";
+    let engine = "/spec/gateway/target/docker/engine";
     let (mut state, observations) =
-        docker_only_journey(&capabilities, &["/spec/gateway/runtime/provider", engine]);
+        docker_only_journey(&capabilities, &["/spec/gateway/target", engine]);
     state
-        .answer(
-            &capabilities,
-            "/spec/gateway/runtime/provider",
-            Some(json!("docker")),
-        )
+        .answer(&capabilities, "/spec/gateway/target", Some(json!("docker")))
         .unwrap();
     let resolution = state
         .resolve_with_observations(&capabilities, &observations)
@@ -4409,12 +4538,13 @@ fn the_engine_question_has_no_note_before_the_machine_was_asked() {
     let base =
         PartialDocument::from_yaml(include_bytes!("../../../examples/onboarding/openclaw.yaml"))
             .unwrap();
-    let state = JourneyDefinition::new("runtime", base)
-        .ask(["/spec/gateway/engine"])
+    let engine = "/spec/gateway/target/docker/engine";
+    let state = JourneyDefinition::new("target", base)
+        .ask([engine])
         .start(&capabilities)
         .unwrap();
     assert_eq!(
-        engine_note(&state, &capabilities, &DiscoveryObservations::new()),
+        engine_note(&state, &capabilities, &DiscoveryObservations::new(), engine),
         None
     );
 }
@@ -4422,18 +4552,14 @@ fn the_engine_question_has_no_note_before_the_machine_was_asked() {
 #[test]
 fn an_authored_engine_clears_the_engine_question_note() {
     let capabilities = Capabilities::available();
-    let engine = "/spec/gateway/engine";
+    let engine = "/spec/gateway/target/podman/engine";
     let (mut state, observations) =
-        docker_only_journey(&capabilities, &["/spec/gateway/runtime/provider", engine]);
+        docker_only_journey(&capabilities, &["/spec/gateway/target", engine]);
     state
-        .answer(
-            &capabilities,
-            "/spec/gateway/runtime/provider",
-            Some(json!("podman")),
-        )
+        .answer(&capabilities, "/spec/gateway/target", Some(json!("podman")))
         .unwrap();
     assert_eq!(
-        engine_note(&state, &capabilities, &observations).as_deref(),
+        engine_note(&state, &capabilities, &observations, engine).as_deref(),
         Some(NO_ENGINE_REASON)
     );
     state

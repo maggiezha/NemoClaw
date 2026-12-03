@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 fn input() -> Value {
     let mut value: Value =
-        serde_saphyr::from_str(include_str!("../../../examples/local.yaml")).unwrap();
+        serde_saphyr::from_str(include_str!("../../../examples/agents/local.yaml")).unwrap();
     value["spec"]["sandboxes"]["assistant"]["network"] = json!({
         "policy": {"explicit": {
             "version": 1,
@@ -311,6 +311,12 @@ fn openshell_rejects_well_formed_but_invalid_middleware_bindings() {
             }),
         ),
         ("duplicate order", duplicate_order),
+        (
+            "selector with a port",
+            guard_changed(|binding| {
+                binding["endpoints"] = json!({"include": ["docs.example.com:443"]});
+            }),
+        ),
     ] {
         assert!(
             validator.is_valid(&value),
@@ -447,10 +453,15 @@ fn policy_choice_preserves_the_export_shape() {
             NetworkPolicy::Explicit(explicit),
             json!({"policy": explicit_input}),
         ),
+        (
+            NetworkPolicy::Reference("docs-only".into()),
+            json!({"policyRef": "docs-only"}),
+        ),
     ] {
         let network = Network {
             policy,
             grants: Default::default(),
+            grant_refs: Default::default(),
         };
         network.validate().unwrap();
         assert_eq!(serde_json::to_value(&network).unwrap(), expected);

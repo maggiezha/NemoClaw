@@ -9,7 +9,6 @@ use nemoclaw_fabric::agent::{
     SECTIONS, SETTINGS,
 };
 use openshell_provider::OpenShell;
-use std::borrow::Cow;
 
 /// Starts and stops agents through Fabric's `fabric-agent-ctl` in their sandbox.
 #[derive(Clone)]
@@ -18,7 +17,8 @@ pub struct AgentBackend(pub OpenShell);
 /// What the sandbox's Fabric bridge reconciles for an agent: its sandbox by
 /// name, and the document the agent's inputs compose.
 fn configuration_row(row: &Row) -> Result<Row, ObservationError> {
-    let config = agent::compose(row).map_err(|_| ObservationError::Query)?;
+    // As the harness image's adapter accepts it; the plan checked the same.
+    let config = agent::compose_for_harness(row).map_err(|_| ObservationError::Query)?;
     let mut configured = nemoclaw_openshell::without_gateway(row);
     configured.insert("name".into(), row.get(SANDBOX).cloned().unwrap_or_default());
     configured.insert("config_json".into(), config.to_string());
@@ -78,13 +78,25 @@ impl Backend for AgentBackend {
             (None, error) => Mutation::failed(error.unwrap_or(ObservationError::Incomplete)),
         }
     }
+    async fn update(&self, kind: &str, desired: &Row, prior: &Row) -> Mutation {
+        // A runtime that refresh found not running plans an unknown ID, but it
+        // can still hold the agent's kept state or ports; ensure stops it, by
+        // the ID it had, before it starts another.
+        let mut desired = desired.clone();
+        if desired.get("runtime_id").is_none_or(String::is_empty)
+            && let Some(runtime_id) = prior.get("runtime_id")
+        {
+            desired.insert("runtime_id".into(), runtime_id.clone());
+        }
+        self.ensure(kind, &desired).await
+    }
     async fn remove(&self, _: &str, prior: &Row, destroying: bool) -> Result<(), ObservationError> {
         configuration::remove(&self.0, &configuration_row(prior)?, destroying).await
     }
 }
 
 /// The agent's document is valid Fabric configuration that its harness accepts.
-fn validate(known: &Row, unknown: &[&str]) -> Result<(), Cow<'static, str>> {
+fn validate(known: &Row, unknown: &[&str]) -> Result<(), nemoclaw_tofu::InputError> {
     let document = [NAME, DESCRIPTION, ADAPTER_ID, HARNESS_CATALOG, SETTINGS.1]
         .into_iter()
         .chain(SECTIONS.map(|(_, field)| field));
@@ -115,7 +127,7 @@ fn sandbox_kept(
 }
 
 /// The runtime's ID carries forward while it runs; a runtime that stopped is
-/// replaced by one with a new ID.
+/// replaced by one with a new ID, after apply stops it by its prior ID.
 fn runtime_id(
     name: &str,
     prior: &nemoclaw_tofu::State,

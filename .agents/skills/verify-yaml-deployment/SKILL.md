@@ -67,7 +67,7 @@ SUBNET=172.30.190.0/24
 echo "$GATEWAY_PORT $SUBNET" >> "$EVIDENCE/identity.txt"
 ```
 
-The committed examples use gateway ports 17901–17909 and networks 172.30.180.0/24–172.30.188.0/24; stay outside them and outside anything already listed.
+The GTC DC examples use gateway ports 17901–17909 and networks 172.30.180.0/24–172.30.188.0/24, and the other committed examples use lower ones; stay outside them and outside anything already listed.
 The target file says how this host reaches Docker; where it uses sudo, put `sudo` before every `docker` command in this skill.
 
 ### Build the Bundle and Image
@@ -107,7 +107,7 @@ cp "$EXAMPLE" "$RUN_DIR/deployment.yaml"
 ```
 
 1. `metadata.uid` → `$UID_`; `metadata.name` → `verify-$AGENT-$TARGET`.
-2. `spec.gateway.endpoint` → `http://127.0.0.1:$GATEWAY_PORT`; `spec.gateway.networkCIDR` → `$SUBNET`.
+2. `spec.gateway.target.docker.port` → `$GATEWAY_PORT`; `spec.gateway.target.docker.networkCIDR` → `$SUBNET`.
 3. Every `image.ref` and service `image` with a zero digest → the built references (`$IMAGE` for the sandbox).
 4. The inference source's edits from the target file, such as replacing `services` and `inferenceProviders`.
 5. The agent file's edits, such as `serviceExposures` and `harness.settings`.
@@ -142,7 +142,7 @@ tail -20 "$EVIDENCE/apply.txt"
 `--non-interactive` applies only to `plan` and `apply`; `export` and `destroy` reject it.
 The target file gives the `nc` variant for its Docker access and credential passing.
 The first plan lists the gateway, provider, sandbox, and workspace to create; apply ends with `Apply complete` and prints `OpenShell workspace: $WORKSPACE`.
-When the YAML declares `serviceExposures`, apply also lists each one's URL under **Service URLs**, as `assistant/SERVICE: URL`; plan never does, because the gateway assigns the URL at creation.
+When the YAML declares `serviceExposures`, apply also lists each one's URL under **Service URLs**, as `assistant/SERVICE: URL`; plan never does, because the gateway assigns the URL when it exposes the service.
 When it declares `harness.settings.interfaces`, apply lists each interface under **Agent interfaces** with its `Forward`, `Token`, and `Sign in` commands, and never a token value.
 It also prints `Model and agent responses were not tested.`: the deployment isn't ready until [deploy-and-answer](features/deploy-and-answer.md) gets a reply.
 
@@ -201,7 +201,7 @@ When destroy fails, keep the state directory and the bundle: they are the only r
 Run destroy and the removal below in one sequence, never concurrently: removing the state or bundle mid-destroy fails it and strands the deployment.
 
 Destroy retains the gateway's storage and, for a managed model service, its model data.
-Remove what this run created with [Remove Retained Resources](../../../docs/build-deploy/usage.md#remove-retained-resources), selecting by this run's UID only:
+Remove what this run created with [Removing Retained Resources](../../../docs/build-deploy/usage.md#removing-retained-resources), selecting by this run's UID only:
 
 ```sh
 owner_label="label=nemoclaw.nvidia.com/uid=$UID_"
@@ -222,7 +222,7 @@ docker network ls --quiet --filter "$owner_label" | xargs -r docker network rm
 docker ps --all --format '{{.Names}}' | grep -c "^openshell-$WORKSPACE--" || true
 ```
 
-Both counts must be 0; otherwise keep the state directory and the bundle, as [Remove Retained Resources](../../../docs/build-deploy/usage.md#remove-retained-resources) requires.
+Both counts must be 0; otherwise keep the state directory and the bundle, as [Removing Retained Resources](../../../docs/build-deploy/usage.md#removing-retained-resources) requires.
 Then remove them and check that the evidence still lists:
 
 ```sh

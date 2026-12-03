@@ -48,13 +48,14 @@ impl Fixture {
                 "cargo",
                 r#"#!/bin/sh
 if [ "$1 $2" = 'nextest --version' ]; then
-    printf 'cargo-nextest 0.9.151\n'
+    printf 'cargo-nextest 0.9.152\n'
     exit 0
 fi
 printf '%s\n' "$@" > arguments
 { printf '%s\n' "$@"; printf -- '--\n'; } >> invocations
 printf '%s\n' "${NEXTEST_TEST_THREADS-unset}" > test-threads-env
 printf '%s\n' "${CARGO_PROFILE_DEV_DEBUG-unset}" > profile-debug-env
+printf '%s\n' "${NEMOCLAW_BUNDLE_VERSION-unset}" > bundle-version-env
 [ -n "${NEMOCLAW_HCL_CASE-}" ] && printf '%s\n' "$NEMOCLAW_HCL_CASE" >> hcl-cases
 if [ "$1" = build ]; then
     /bin/mkdir -p target/debug
@@ -71,7 +72,6 @@ if [ "$1 $2" = 'nextest list' ]; then
     done
     case $profile in
         contract) printf '%s\n' "${CARGO_LIST_CONTRACT:-$CARGO_LIST}" ;;
-        fixtures) printf '%s\n' "${CARGO_LIST_FIXTURES:-$CARGO_LIST}" ;;
         integration) printf '%s\n' "${CARGO_LIST_INTEGRATION:-$CARGO_LIST}" ;;
         live-docker) printf '%s\n' "${CARGO_LIST_LIVE_DOCKER:-$CARGO_LIST}" ;;
         live-kind) printf '%s\n' "${CARGO_LIST_LIVE_KIND:-$CARGO_LIST}" ;;
@@ -79,7 +79,7 @@ if [ "$1 $2" = 'nextest list' ]; then
     esac
     exit "${CARGO_RESULT:-0}"
 fi
-printf '%s\n' "$NEMOCLAW_TEST_BUNDLE" "${NEMOCLAW_TEST_TOFU-unset}" "${NEMOCLAW_TEST_PROVIDER-unset}" > inputs
+printf '%s\n' "$NEMOCLAW_TEST_BUNDLE" "${NEMOCLAW_TEST_TOFU-unset}" "${NEMOCLAW_TEST_PROVIDER-unset}" "${NEMOCLAW_TEST_FIXTURES-unset}" > inputs
 exit "${CARGO_RESULT:-0}"
 "#,
             ),
@@ -159,6 +159,15 @@ exit "${CARGO_RESULT:-0}"
             .env_remove("GITHUB_ENV")
             .env_remove("GITHUB_PATH")
             .env_remove("GITHUB_STEP_SUMMARY");
+        // A CI run's numbered version needs the checkout's history.
+        for name in [
+            "GITHUB_REPOSITORY",
+            "GITHUB_WORKFLOW_REF",
+            "GITHUB_RUN_NUMBER",
+            "GITHUB_RUN_ATTEMPT",
+        ] {
+            command.env_remove(name);
+        }
         command
     }
 
@@ -168,6 +177,26 @@ exit "${CARGO_RESULT:-0}"
 
     fn arguments(&self) -> String {
         fs::read_to_string(self.0.path().join("arguments")).unwrap()
+    }
+
+    /// Each cargo call's arguments, in order.
+    fn invocations(&self) -> Vec<String> {
+        fs::read_to_string(self.0.path().join("invocations"))
+            .unwrap_or_default()
+            .split("--\n")
+            .filter(|call| !call.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The test inputs the last test run received: the bundle, OpenTofu, the
+    /// provider, and the fixture executables' directory.
+    fn inputs(&self) -> Vec<String> {
+        fs::read_to_string(self.0.path().join("inputs"))
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     /// Each `nextest archive` call's archive file and filterset, in order.
@@ -324,13 +353,16 @@ fi
             "dist/linux_arm64/bin/nemoclaw",
             "dist/linux_arm64/libexec/tofu",
             ".tools/protoc-36.2/bin/protoc",
-            ".tools/nextest-0.9.151/cargo-nextest",
+            ".tools/nextest-0.9.152/cargo-nextest",
             "target/debug/terraform-provider-openshell",
             "target/debug/terraform-provider-fabric",
             "target/debug/terraform-provider-vllm",
             "target/debug/terraform-provider-ollama",
             "target/debug/terraform-provider-host",
+            "target/debug/nemoclaw-fixture-control",
+            "target/debug/nemoclaw-fixture-provider",
             "target/debug/nemoclaw-fixture-ssh",
+            "target/debug/nemoclaw-fixture-ssh-simulator",
         ] {
             let file = self.0.path().join(path);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -363,12 +395,74 @@ fn lifecycle_partition_reaches_nextest_without_changing_the_selected_suite() {
     );
     // The bundle supplies OpenTofu and the providers; each provider's own
     // tests use the one Cargo built.
-    let inputs = fs::read_to_string(fixture.0.path().join("inputs")).unwrap();
-    let inputs: Vec<_> = inputs.lines().collect();
-    assert_eq!(inputs.len(), 3, "{inputs:?}");
+    let inputs = fixture.inputs();
+    assert_eq!(inputs.len(), 4, "{inputs:?}");
     assert!(inputs[0].ends_with("/dist/linux_arm64"), "{inputs:?}");
-    assert!(std::path::Path::new(inputs[0]).is_absolute(), "{inputs:?}");
-    assert_eq!(inputs[1..], ["unset", "unset"]);
+    assert!(std::path::Path::new(&inputs[0]).is_absolute(), "{inputs:?}");
+    assert_eq!(inputs[1..3], ["unset", "unset"]);
+}
+
+/// CI runs the unit tests in partitions on separate runners. Each partition
+/// gives nextest its slice; the doctests, which nextest doesn't run, run once,
+/// with the first partition.
+#[test]
+fn unit_test_partitions_reach_nextest_and_only_the_first_runs_the_doctests() {
+    for (partition, doctests) in [("slice:1/2", true), ("slice:2/2", false)] {
+        let fixture = Fixture::new();
+        let output = fixture.run(&["test", "--partition", partition]);
+        assert!(
+            output.status.success(),
+            "{partition}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let invocations = fixture.invocations();
+        let nextest = invocations
+            .iter()
+            .find(|call| call.starts_with("nextest\nrun\n"))
+            .unwrap_or_else(|| panic!("{partition}: no nextest run in {invocations:?}"));
+        assert!(
+            nextest.contains(&format!("--partition\n{partition}\n")),
+            "{nextest}"
+        );
+        assert!(nextest.contains("--profile\nci\n"), "{nextest}");
+        assert_eq!(
+            invocations
+                .iter()
+                .any(|call| call.starts_with("test\n") && call.contains("--doc\n")),
+            doctests,
+            "{partition}: {invocations:?}"
+        );
+    }
+}
+
+/// Tests started from another package find the fixture executables in the
+/// directory the runner names, where Cargo leaves a build's executables.
+#[test]
+fn test_steps_build_the_fixture_executables_and_name_their_directory() {
+    for step in ["test", "contract", "integration"] {
+        let fixture = Fixture::new();
+        let output = fixture.run(&[step]);
+        assert!(
+            output.status.success(),
+            "{step}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let invocations = fixture.invocations();
+        assert!(
+            invocations[0].starts_with("build\n--locked\n--workspace\n--all-targets\n"),
+            "{step} must build every executable before its tests: {invocations:?}"
+        );
+        assert!(
+            invocations[1].starts_with("nextest\nrun\n"),
+            "{step}: {invocations:?}"
+        );
+        let fixtures = fixture.inputs()[3].clone();
+        assert!(
+            std::path::Path::new(&fixtures).is_absolute(),
+            "{step}: {fixtures}"
+        );
+        assert!(fixtures.ends_with("/target/debug"), "{step}: {fixtures}");
+    }
 }
 
 #[test]
@@ -411,18 +505,26 @@ fn archived_lifecycle_uses_the_checkout_without_building_again() {
             "archive execution must not request a build: {args}"
         );
     }
+    let invocations = fixture.invocations();
+    assert!(
+        !invocations.iter().any(|call| call.starts_with("build\n")),
+        "{invocations:?}"
+    );
+    // The lifecycle inputs unpack the fixture executables into the checkout.
+    let fixtures = fixture.inputs()[3].clone();
+    assert!(std::path::Path::new(&fixtures).is_absolute(), "{fixtures}");
+    assert!(fixtures.ends_with("/target/debug"), "{fixtures}");
 }
 
 #[test]
 fn lifecycle_options_cannot_silently_narrow_default_or_other_ci_steps() {
-    let partition = "--partition requires ci contract or integration";
+    let partition = "--partition requires ci test, contract, or integration";
     let archive = "--archive-file requires ci contract, integration, live-docker, or live-kind";
     let images = "--images requires ci live-docker or live-kind";
     for (args, expected) in [
         (vec!["integration", "--images", "images.tar.zst"], images),
         (vec!["--images", "images.tar.zst"], images),
         (vec!["--partition", "hash:1/2"], partition),
-        (vec!["test", "--partition", "hash:1/2"], partition),
         (vec!["live-docker", "--partition", "hash:1/2"], partition),
         (vec!["fmt", "--archive-file", "tests.tar.zst"], archive),
         (vec!["--archive-file", "tests.tar.zst"], archive),
@@ -438,7 +540,7 @@ fn lifecycle_options_cannot_silently_narrow_default_or_other_ci_steps() {
 }
 
 #[test]
-fn archive_packages_tools_and_the_ssh_relay_but_leaves_providers_to_the_bundle_and_nextest() {
+fn archive_packages_tools_and_fixture_executables_but_leaves_providers_to_the_bundle_and_nextest() {
     let fixture = Fixture::new();
     fixture.seed_build_outputs();
     // Tool discovery uses the fixture's explicit PROTOC and cargo commands.
@@ -468,8 +570,11 @@ fn archive_packages_tools_and_the_ssh_relay_but_leaves_providers_to_the_bundle_a
         assert!(!unpacked.path().join(&path).exists(), "{path}");
     }
     for path in [
-        ".tools/nextest-0.9.151/cargo-nextest",
+        ".tools/nextest-0.9.152/cargo-nextest",
+        "target/debug/nemoclaw-fixture-control",
+        "target/debug/nemoclaw-fixture-provider",
         "target/debug/nemoclaw-fixture-ssh",
+        "target/debug/nemoclaw-fixture-ssh-simulator",
     ] {
         let file = unpacked.path().join(path);
         assert_eq!(fs::read_to_string(&file).unwrap(), path);
@@ -484,22 +589,31 @@ fn archive_packages_tools_and_the_ssh_relay_but_leaves_providers_to_the_bundle_a
 /// Run `ci archive` with a distinct test binary selected by each profile.
 fn archive_layers(fixture: &Fixture, platform: &str) -> Output {
     fixture.seed_build_outputs();
+    // Cargo's build directory, whose layout the runner must not assume.
+    let e2e = fixture
+        .0
+        .path()
+        .join("build-dir/nemoclaw-e2e/0123/out/e2e-0123");
+    fs::create_dir_all(e2e.parent().unwrap()).unwrap();
+    fs::write(&e2e, "e2e test executable").unwrap();
+    let kind = serde_json::json!({"rust-suites": {"nemoclaw-e2e::e2e": {
+        "binary-path": e2e,
+        "testcases": {"case": {"filter-match": {"status": "matches"}}},
+    }}});
     fixture
         .command(&["archive"])
         .env("TEST_PLATFORM", platform)
         .env("CARGO_LIST_CONTRACT", suite("contract-suite"))
-        .env("CARGO_LIST_FIXTURES", suite("fixture-suite"))
         .env("CARGO_LIST_INTEGRATION", suite("integration-suite"))
         .env("CARGO_LIST_LIVE_DOCKER", suite("docker-suite"))
-        .env("CARGO_LIST_LIVE_KIND", suite("kind-suite"))
+        .env("CARGO_LIST_LIVE_KIND", kind.to_string())
         .output()
         .unwrap()
 }
 
 /// Each test job downloads only the executables its layer runs, so each layer
-/// gets its own archive. The contract archive also selects the fixture tests,
-/// whose packages' executables the contract tests start; Linux also archives
-/// the live suites, so live jobs need not compile.
+/// gets its own archive; Linux also archives the live suites, so live jobs
+/// need not compile.
 #[test]
 fn linux_archives_each_test_layer_separately_so_each_job_downloads_only_its_tests() {
     let fixture = Fixture::new();
@@ -514,7 +628,7 @@ fn linux_archives_each_test_layer_separately_so_each_job_downloads_only_its_test
         [
             (
                 ".build/ci/contract.tar.zst".to_owned(),
-                "binary_id(=contract-suite) | binary_id(=fixture-suite)".to_owned()
+                "binary_id(=contract-suite)".to_owned()
             ),
             (
                 ".build/ci/integration.tar.zst".to_owned(),
@@ -522,10 +636,25 @@ fn linux_archives_each_test_layer_separately_so_each_job_downloads_only_its_test
             ),
             (
                 ".build/ci/live.tar.zst".to_owned(),
-                "binary_id(=docker-suite) | binary_id(=kind-suite)".to_owned()
+                "binary_id(=docker-suite) | binary_id(=nemoclaw-e2e::e2e)".to_owned()
             ),
         ]
     );
+}
+
+/// The hosted and GPU HCL case jobs run the e2e test executable alone, so the
+/// archive step copies out the one nextest lists, wherever Cargo built it.
+#[test]
+fn linux_archive_copies_out_the_e2e_executable_that_hcl_case_jobs_run() {
+    let fixture = Fixture::new();
+    let output = archive_layers(&fixture, "linux_arm64");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let e2e = fixture.0.path().join(".build/ci/e2e");
+    assert_eq!(fs::read_to_string(&e2e).unwrap(), "e2e test executable");
 }
 
 #[test]
@@ -599,46 +728,87 @@ fn live_images_builds_the_agent_and_dummy_images_once_and_saves_them_compressed(
     );
 }
 
-/// CI saves the live images' layers on v1 only; every build imports them.
+/// The GPU HCL cases that run only OpenClaw download a smaller archive.
 #[test]
-fn live_images_import_cached_layers_and_save_them_only_when_ci_asks() {
-    for save in [None, Some("false"), Some("true")] {
-        let fixture = Fixture::new();
-        fixture.fake_container_tools();
-        fixture.seed_image_sources();
-        let mut command = fixture.command(&["live-images"]);
-        command.env_remove("NEMOCLAW_SAVE_GHA_CACHE");
-        if let Some(save) = save {
-            command.env("NEMOCLAW_SAVE_GHA_CACHE", save);
-        }
-        let output = command.output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let log = fixture.docker_log();
-        for name in ["openclaw", "hermes", "dummy"] {
-            let builds: Vec<&str> = log
-                .lines()
-                .filter(|line| line.starts_with(&format!("buildx bake {name} ")))
-                .collect();
-            assert_eq!(builds.len(), 2, "{log}");
-            let scope = format!("type=gha,scope=live-images-{name}-arm64");
-            for build in &builds {
-                assert!(
-                    build.contains(&format!("{name}.cache-from={scope}")),
-                    "{build}"
-                );
-            }
-            assert_eq!(
-                builds[1].contains(&format!("{name}.cache-to={scope},")),
-                save == Some("true"),
-                "NEMOCLAW_SAVE_GHA_CACHE={save:?}: {}",
-                builds[1]
+fn live_images_also_save_the_agent_image_alone() {
+    let fixture = Fixture::new();
+    fixture.fake_container_tools();
+    fixture.seed_image_sources();
+    let output = fixture.run(&["live-images"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let archive = fs::read_to_string(
+        fixture
+            .0
+            .path()
+            .join(".build/ci/live-images-openclaw.tar.zst"),
+    )
+    .unwrap();
+    assert_eq!(
+        archive.trim(),
+        "exported docker.io/library/nc-live-images:openclaw"
+    );
+}
+
+/// Builds the live images with `NEMOCLAW_SAVE_GHA_CACHE` set to `save`, or
+/// unset, and checks that every build imports the cached layers and that the
+/// second build saves them only when CI asks.
+fn assert_live_images_cache(save: Option<&str>) {
+    let fixture = Fixture::new();
+    fixture.fake_container_tools();
+    fixture.seed_image_sources();
+    let mut command = fixture.command(&["live-images"]);
+    command.env_remove("NEMOCLAW_SAVE_GHA_CACHE");
+    if let Some(save) = save {
+        command.env("NEMOCLAW_SAVE_GHA_CACHE", save);
+    }
+    let output = command.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let log = fixture.docker_log();
+    for name in ["openclaw", "hermes", "dummy"] {
+        let builds: Vec<&str> = log
+            .lines()
+            .filter(|line| line.starts_with(&format!("buildx bake {name} ")))
+            .collect();
+        assert_eq!(builds.len(), 2, "{log}");
+        let scope = format!("type=gha,scope=live-images-{name}-arm64");
+        for build in &builds {
+            assert!(
+                build.contains(&format!("{name}.cache-from={scope}")),
+                "{build}"
             );
         }
+        assert_eq!(
+            builds[1].contains(&format!("{name}.cache-to={scope},")),
+            save == Some("true"),
+            "NEMOCLAW_SAVE_GHA_CACHE={save:?}: {}",
+            builds[1]
+        );
     }
+}
+
+// CI saves the live images' layers on v1 only; every build imports them. One
+// test per setting keeps each within the unit test budget.
+#[test]
+fn live_images_import_cached_layers_without_saving_them_by_default() {
+    assert_live_images_cache(None);
+}
+
+#[test]
+fn live_images_import_cached_layers_without_saving_them_when_ci_declines() {
+    assert_live_images_cache(Some("false"));
+}
+
+#[test]
+fn live_images_import_cached_layers_and_save_them_when_ci_asks() {
+    assert_live_images_cache(Some("true"));
 }
 
 #[test]
@@ -671,39 +841,55 @@ fn live_images_report_each_build_duration() {
     }
 }
 
-#[test]
-fn live_images_report_failed_build_duration_and_stop() {
-    let images = ["openclaw", "hermes", "dummy"];
-    for (index, image) in images.iter().enumerate() {
-        let fixture = Fixture::new();
-        fixture.fake_container_tools();
-        fixture.seed_image_sources();
-        let output = fixture
-            .command(&["live-images"])
-            .env("DOCKER_FAIL_IMAGE", image)
-            .output()
-            .unwrap();
-        let report = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success(), "{report}");
-        let failure = format!("Failed to build live image nc-live-images:{image} after ");
-        let duration = report
-            .lines()
-            .find_map(|line| line.strip_prefix(&failure))
-            .unwrap_or_else(|| panic!("missing failed duration: {report}"));
-        let seconds: f64 = duration.strip_suffix('s').unwrap().parse().unwrap();
-        assert!(seconds.is_finite() && seconds >= 0.0, "{report}");
+const LIVE_IMAGES: [&str; 3] = ["openclaw", "hermes", "dummy"];
+
+/// Fails the build of `LIVE_IMAGES[index]` and checks that the report gives
+/// its duration and that no later image starts.
+fn assert_failed_live_image_build_stops(index: usize) {
+    let image = LIVE_IMAGES[index];
+    let fixture = Fixture::new();
+    fixture.fake_container_tools();
+    fixture.seed_image_sources();
+    let output = fixture
+        .command(&["live-images"])
+        .env("DOCKER_FAIL_IMAGE", image)
+        .output()
+        .unwrap();
+    let report = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    let failure = format!("Failed to build live image nc-live-images:{image} after ");
+    let duration = report
+        .lines()
+        .find_map(|line| line.strip_prefix(&failure))
+        .unwrap_or_else(|| panic!("missing failed duration: {report}"));
+    let seconds: f64 = duration.strip_suffix('s').unwrap().parse().unwrap();
+    assert!(seconds.is_finite() && seconds >= 0.0, "{report}");
+    assert!(
+        !report.contains(&format!("Built live image nc-live-images:{image} in ")),
+        "{report}"
+    );
+    for later in &LIVE_IMAGES[index + 1..] {
         assert!(
-            !report.contains(&format!("Built live image nc-live-images:{image} in ")),
+            !report.contains(&format!("Building live image nc-live-images:{later}")),
             "{report}"
         );
-        for later in &images[index + 1..] {
-            assert!(
-                !report.contains(&format!("Building live image nc-live-images:{later}")),
-                "{report}"
-            );
-        }
-        assert!(!fixture.0.path().join("containerd.log").exists());
     }
+    assert!(!fixture.0.path().join("containerd.log").exists());
+}
+
+#[test]
+fn live_images_report_a_failed_first_build_and_stop() {
+    assert_failed_live_image_build_stops(0);
+}
+
+#[test]
+fn live_images_report_a_failed_middle_build_and_stop() {
+    assert_failed_live_image_build_stops(1);
+}
+
+#[test]
+fn live_images_report_a_failed_last_build() {
+    assert_failed_live_image_build_stops(2);
 }
 
 #[test]
@@ -789,6 +975,71 @@ fn bundle_builds_its_build_tool_so_it_can_run_without_the_build_step() {
     assert!(!args.contains("--no-default-features"), "{args}");
     let bundled = fs::read_to_string(fixture.0.path().join("bundled")).unwrap();
     assert_eq!(bundled, "bundle\n--platform\nlinux_arm64\n");
+}
+
+/// A part of a split bundle resolves features for every bundle package, as the
+/// whole bundle build does, so all parts share its cached dependencies.
+#[test]
+fn bundle_executables_compile_only_those_with_the_whole_bundles_features() {
+    let fixture = Fixture::new();
+    // A part names the bundle's version, which hashes the source inputs.
+    for root in nemoclaw_build::SOURCE_ROOTS {
+        let path = fixture.0.path().join(root);
+        if !path.exists() {
+            fs::create_dir_all(path).unwrap();
+        }
+    }
+    let output = fixture.run(&[
+        "bundle",
+        "--executables",
+        "terraform-provider-vllm,terraform-provider-fabric",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fixture.invocations(),
+        [concat!(
+            "build\n--locked\n--release\n--target\naarch64-unknown-linux-gnu\n--timings\n",
+            "-p\nnemoclaw-cli\n-p\nnemoclaw-provider\n-p\nopenshell-provider\n-p\nfabric-provider\n",
+            "--bin\nterraform-provider-vllm\n--bin\nterraform-provider-fabric\n",
+        )]
+    );
+    assert!(!fixture.0.path().join("bundled").exists());
+    let version = fs::read_to_string(fixture.0.path().join("bundle-version-env")).unwrap();
+    assert!(
+        version.starts_with("0.1.0-dev."),
+        "a local part names the sources' version: {version}"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.0.path().join("target/bundle-version")).unwrap(),
+        version.trim_end(),
+        "the part records the version it compiled for the assembly"
+    );
+}
+
+#[test]
+fn bundle_executables_name_bundle_executables_for_the_bundle_step_only() {
+    let step = "--executables requires ci bundle";
+    let executable = "--executables takes only the bundle's executables";
+    for (args, expected) in [
+        (vec!["build", "--executables", "nemoclaw"], step),
+        (vec!["--executables", "nemoclaw"], step),
+        (
+            vec!["bundle", "--executables", "nemoclaw-build"],
+            executable,
+        ),
+        (vec!["bundle", "--executables", ""], executable),
+    ] {
+        let fixture = Fixture::new();
+        let output = fixture.run(&args);
+        assert!(!output.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{args:?}: {error}");
+        assert!(fixture.invocations().is_empty(), "{args:?}");
+    }
 }
 
 #[test]

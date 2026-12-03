@@ -4,7 +4,8 @@
 //! OpenTofu, and the real Docker provider, against a fake Docker engine and
 //! the OpenShell fixture gateway. The `tofu test` scenarios mock the Docker
 //! provider, so they cannot show what it creates, replaces, or deletes, or
-//! the provider errors that a failed readiness check reports.
+//! the provider errors that a failed readiness check reports. They also
+//! check the error that names a stopped managed gateway container.
 //!
 //! The engine keeps what the Docker provider creates. Each application
 //! container's health is scripted by name: an HTTP status sequence, a
@@ -284,6 +285,8 @@ struct Scenario {
     /// The statuses the web health endpoint answers; the last one repeats.
     web: Arc<Mutex<VecDeque<u16>>>,
     web_requests: Arc<Mutex<usize>>,
+    /// The warnings the deployment's operations reported.
+    warnings: Arc<Mutex<Vec<String>>>,
     prefix: String,
     _web: http_fixture::Fixture,
     _engine: http_fixture::Fixture,
@@ -365,8 +368,9 @@ impl Scenario {
             "apiVersion":"nemoclaw.nvidia.com/v1alpha1","kind":"NemoClawConfig",
             "metadata":{"name":"container-lifecycle","uid":OWNER},
             "spec":{
-                "gateway":{"management":"managed","runtime":{"provider":"docker"},
-                    "endpoint":gateway.endpoint,"engine":engine.endpoint,"networkCIDR":"172.30.123.0/24"},
+                "gateway":{"management":"managed","target":{"docker":{
+                    "port":nemoclaw_e2e::loopback_port(&gateway.endpoint),
+                    "engine":engine.endpoint,"networkCIDR":"172.30.123.0/24"}}},
                 "inferenceProviders":{"hosted":{"provider":"openai","endpoint":"https://inference.example.test/v1"}},
                 "services":{
                     "web":{"kind":"container","image":application_image('a'),
@@ -385,14 +389,23 @@ impl Scenario {
         let prefix = Document::parse(document.to_string().as_bytes())
             .unwrap()
             .workspace();
+        let warnings = Arc::new(Mutex::new(Vec::new()));
+        let reported = warnings.clone();
         let scenario = Self {
             cancel: CancellationToken::new(),
-            deployment: Deployment::new(directory.path(), &bundle),
+            deployment: Deployment::new(directory.path(), &bundle).with_progress(Arc::new(
+                move |event| {
+                    if let nemoclaw_sdk::Progress::Warning { message } = event {
+                        reported.lock().unwrap().push(message);
+                    }
+                },
+            )),
             document,
             host,
             gateway,
             web,
             web_requests,
+            warnings,
             prefix,
             _web: web_endpoint,
             _engine: engine,
@@ -737,11 +750,17 @@ async fn interrupted_setup_is_unfinished_and_retry_completes_without_duplicates(
         matches!(result, Err(nemoclaw_sdk::Error::Cancelled)),
         "{result:?}"
     );
-    // The interrupted apply kept its record of the created container.
-    let state: Value = serde_json::from_slice(
-        &std::fs::read(s._directory.path().join("terraform.tfstate")).unwrap(),
-    )
-    .unwrap();
+    // The interrupted apply kept its record of the created container. A
+    // state that is missing or unreadable names how OpenTofu ended.
+    let bytes = std::fs::read(s._directory.path().join("terraform.tfstate"));
+    let state: Value = match bytes.as_deref().map(serde_json::from_slice) {
+        Ok(Ok(state)) => state,
+        error => panic!(
+            "the interrupted apply left no readable state ({} bytes: {error:?}); warnings: {:?}",
+            bytes.as_ref().map_or(0, Vec::len),
+            s.warnings.lock().unwrap()
+        ),
+    };
     let recorded = state["resources"]
         .as_array()
         .unwrap()
@@ -892,4 +911,54 @@ async fn apply_refuses_removal_and_destroy_deletes_owned_applications_keeping_ot
     s.apply().await.unwrap();
     assert_one_container_each(&s);
     s.assert_no_unexpected_requests();
+}
+
+/// A stopped managed gateway container stops plan, apply, and destroy before
+/// any change, with an error that names the container and how to start it.
+/// A gateway that is unreachable while its container runs keeps OpenTofu's
+/// error: only the container's observed state selects the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires NEMOCLAW_TEST_BUNDLE; fake Docker engine and OpenShell fixture"]
+async fn a_stopped_gateway_container_is_named_with_how_to_start_it() {
+    let s = Scenario::new().await;
+    s.apply().await.unwrap();
+    let (containers, mutations) = (s.containers(), s.mutations());
+    let name = format!("{}-gateway", s.prefix);
+    let engine = s.document["spec"]["gateway"]["target"]["docker"]["engine"]
+        .as_str()
+        .unwrap();
+    let start = format!("`docker --host {engine} start {name}`");
+
+    // A gateway whose container runs fails a read with a transport error.
+    s.gateway.state.lock().unwrap().fail_read = Some(("sandbox", tonic::Code::Unavailable));
+    let error = failure(s.apply().await);
+    assert!(error.contains("observation transport failed"), "{error}");
+    assert!(!error.contains(&start), "{error}");
+
+    // The engine reports the container stopped, as after `docker stop`, and
+    // the gateway's API refuses connections.
+    s.gateway.state.lock().unwrap().fail_read = None;
+    s.gateway.stop();
+    {
+        let mut host = s.host.lock().unwrap();
+        let gateway = host.engine.container(&name).unwrap();
+        gateway["State"] = json!({"Status":"exited","Running":false,"ExitCode":137});
+    }
+    let planned = s.deployment.plan(&s.parsed(), &s.cancel).await;
+    let applied = s.apply().await;
+    let destroyed = s.deployment.destroy(&s.cancel).await;
+    for (operation, result) in [
+        ("plan", planned),
+        ("apply", applied),
+        ("destroy", destroyed),
+    ] {
+        let error = failure(result);
+        assert!(
+            error.contains(&format!("managed gateway container {name} is not running")),
+            "{operation}: {error}"
+        );
+        assert!(error.contains(&start), "{operation}: {error}");
+    }
+    assert_eq!(s.containers(), containers);
+    assert_eq!(s.mutations(), mutations);
 }

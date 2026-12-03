@@ -7,14 +7,34 @@
     "/spec/gateway/endpoint": {
       "title": "Gateway endpoint"
     },
-    "/spec/gateway/engine": {
-      "title": "Gateway engine socket"
-    },
     "/spec/gateway/management": {
       "title": "How should NemoClaw reach its gateway?"
     },
-    "/spec/gateway/networkCIDR": {
+    "/spec/gateway/target": {
+      "title": "Where should the sandbox run?",
+      "description": "The gateway runs every sandbox on a container engine or an existing cluster."
+    },
+    "/spec/gateway/target/docker/engine": {
+      "title": "Gateway engine socket"
+    },
+    "/spec/gateway/target/docker/networkCIDR": {
       "title": "Gateway network (CIDR)"
+    },
+    "/spec/gateway/target/docker/port": {
+      "title": "Gateway port"
+    },
+    "/spec/gateway/target/openshift/expose/route/annotations/*": {
+      "title": "Route annotation",
+      "description": "A value NemoClaw passes unchanged to the gateway's OpenShift Route, such as a setting the cluster's router reads."
+    },
+    "/spec/gateway/target/podman/engine": {
+      "title": "Gateway engine socket"
+    },
+    "/spec/gateway/target/podman/networkCIDR": {
+      "title": "Gateway network (CIDR)"
+    },
+    "/spec/gateway/target/podman/port": {
+      "title": "Gateway port"
     },
     "/spec/inferenceProviders/*/api": {
       "title": "Which inference API should the harness speak?"
@@ -39,9 +59,6 @@
     "/spec/sandboxes/*/agent/name": {
       "title": "Name the agent"
     },
-    "/spec/sandboxes/*/harness/execution/timeoutSeconds": {
-      "title": "Agent timeout (seconds)"
-    },
     "/spec/sandboxes/*/harness/kind": {
       "title": "Choose your agent harness",
       "description": "The harness is the agent environment NemoClaw installs and isolates. More harnesses will be offered later."
@@ -54,11 +71,7 @@
     },
     "/spec/sandboxes/*/network/tier": {
       "title": "Network tier",
-      "description": "The agent reaches its inference endpoint and nothing else on the network."
-    },
-    "/spec/gateway/runtime/provider": {
-      "title": "Where should the sandbox run?",
-      "description": "The runtime owns the gateway and local sandbox resources."
+      "description": "Isolated lets the agent reach only the endpoints this configuration declares."
     },
     "/spec/services/*/authentication": {
       "title": "Service authentication"
@@ -261,7 +274,11 @@
     "/spec/sandboxes/*/network/tier": {
       "isolated": "Isolated"
     },
-    "/spec/gateway/runtime/provider": {
+    "/spec/integrations/*/provider": {
+      "brave": "Brave",
+      "tavily": "Tavily"
+    },
+    "/spec/gateway/target": {
       "docker": "Docker",
       "podman": "Podman",
       "kubernetes": "Kubernetes",

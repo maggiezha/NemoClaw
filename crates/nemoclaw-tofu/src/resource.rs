@@ -3,7 +3,9 @@
 
 use crate::{Backend, Definition, Mutation, Protection, Row, State, plan_update};
 use async_trait::async_trait;
-use nemoclaw_backend::{Binding, Bound, Observation, ObservationError, refresh};
+use nemoclaw_backend::{
+    Binding, Bound, CREATED_NOTHING_SUMMARY, Observation, ObservationError, refresh,
+};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -139,8 +141,20 @@ impl ResourceAdapter {
                 .copied()
                 .filter(|field| matches!(config.get(*field), Some(Value::Unknown)))
                 .collect();
-            if let Err(requirement) = check(&known, &unknown) {
-                diags.root_error("Invalid configuration", requirement.into_owned());
+            if let Err(error) = check(&known, &unknown) {
+                match error.field {
+                    Some(field) => {
+                        let attribute = self.definition.attribute_of(field);
+                        let path = error
+                            .within
+                            .iter()
+                            .fold(AttributePath::new(attribute), |path, step| {
+                                path.attribute(*step)
+                            });
+                        diags.error(format!("Invalid {attribute}"), error.reason, path);
+                    }
+                    None => diags.root_error("Invalid configuration", error.reason),
+                }
                 return None;
             }
         }
@@ -270,9 +284,13 @@ impl ResourceAdapter {
             {
                 continue;
             }
+            // Nor carried ones, which hold the configuration as written: an
+            // empty one, such as the endpoint of a managed Kubernetes gateway
+            // that nothing publishes, leaves nothing unobserved.
+            let carried = self.definition.carried.contains(&field);
             if observed
                 .get(field)
-                .is_none_or(|value| value.is_empty() && !self.optional(field))
+                .is_none_or(|value| value.is_empty() && !self.optional(field) && !carried)
             {
                 return Err(ObservationError::Incomplete);
             }
@@ -321,8 +339,20 @@ impl ResourceAdapter {
     ) -> Option<State> {
         let (state, error) = mutation.into_parts();
         if let Some(error) = error {
+            // OpenShell validates a sandbox create before it stores anything,
+            // and reports a failure after that with another code, so this
+            // rejection lost no sandbox ID. The live gateway isolation test
+            // checks that order against the pinned OpenShell.
+            let summary = match &error {
+                ObservationError::Rejected {
+                    operation: "CreateSandbox",
+                    code: "InvalidArgument",
+                    ..
+                } if state.is_none() => CREATED_NOTHING_SUMMARY,
+                _ => "Apply incomplete",
+            };
             diags.root_error(
-                "Apply incomplete",
+                summary,
                 self.message(observation_message(error, sandbox_name(desired)), desired),
             );
         }
@@ -369,6 +399,7 @@ impl Resource for ResourceAdapter {
                         } else {
                             AttributeConstraint::Required
                         },
+                        sensitive: self.definition.sensitive.contains(&name),
                         ..Default::default()
                     },
                 )
@@ -583,14 +614,17 @@ impl Resource for ResourceAdapter {
             diags.root_error_short("Update forbidden during destroy");
             return Some((prior, private));
         }
-        let row = match self.row(&planned, false) {
-            Ok(row) => row,
-            Err(error) => {
+        let (row, bound) = match (self.row(&planned, false), self.row(&prior, false)) {
+            (Ok(row), Ok(bound)) => (row, bound),
+            (Err(error), _) | (_, Err(error)) => {
                 diags.root_error_short(error.to_string());
                 return Some((prior, private));
             }
         };
-        let mutation = self.backend.ensure(self.definition.kind, &row).await;
+        let mutation = self
+            .backend
+            .update(self.definition.kind, &row, &bound)
+            .await;
         self.finish(diags, mutation, &row, Some(prior))
             .map(|state| (state, private))
     }
@@ -658,8 +692,16 @@ mod tests {
         }
     }
 
+    /// Also when one is empty, as a managed Kubernetes gateway's endpoint is
+    /// when nothing publishes it.
     #[tokio::test]
     async fn carried_fields_survive_refresh_and_apply_without_being_observed() {
+        for endpoint in ["https://gateway.example", ""] {
+            carried_field_survives_refresh_and_apply(endpoint).await;
+        }
+    }
+
+    async fn carried_field_survives_refresh_and_apply(endpoint: &str) {
         let observed: Row = [("id", "workspace/1"), ("name", "team")]
             .map(|(key, value)| (key.into(), value.into()))
             .into();
@@ -673,7 +715,7 @@ mod tests {
         let state: State = [
             ("id", "workspace/1"),
             ("name", "team"),
-            ("gateway_endpoint", "https://gateway.example"),
+            ("gateway_endpoint", endpoint),
         ]
         .map(|(key, value)| (key.into(), Value::Value(value.into())))
         .into();
@@ -707,18 +749,20 @@ mod tests {
     /// even while others are unknown; the check learns which ones are.
     #[test]
     fn related_inputs_are_validated_together() {
-        fn check(known: &Row, unknown: &[&str]) -> Result<(), std::borrow::Cow<'static, str>> {
+        fn check(known: &Row, unknown: &[&str]) -> Result<(), crate::InputError> {
             if unknown.contains(&"limit") {
                 return Ok(());
             }
             let number = |field: &str| known[field].parse::<u32>().unwrap();
             if number("count") > number("limit") {
-                return Err("count exceeds limit".into());
+                return Err(crate::InputError::at("limit", "count exceeds limit"));
             }
             Ok(())
         }
-        let definition =
-            Definition::new("pool", &["count", "limit", "other"], &[]).validate_inputs(check);
+        // The limit is a typed input, so the diagnostic names its attribute.
+        let definition = Definition::new("pool", &["count", "limit", "other"], &[])
+            .validate_inputs(check)
+            .structured("limits", "limit", crate::shape::Shape::Json);
         let adapter = ResourceAdapter::new(definition, Arc::new(UnusedBackend));
         let config = |limit: Value<String>| -> State {
             [
@@ -746,10 +790,9 @@ mod tests {
                 .validate_config(&mut diags, &config(Value::Value("2".into())))
                 .is_none()
         );
-        assert!(
-            format!("{diags:?}").contains("count exceeds limit"),
-            "{diags:?}"
-        );
+        assert_eq!(diags.errors.len(), 1, "{diags:?}");
+        assert_eq!(diags.errors[0].detail, "count exceeds limit");
+        assert_eq!(diags.errors[0].attribute, AttributePath::new("limits"));
     }
 
     /// A derived attribute is a function of inputs: known while planning once
@@ -847,6 +890,33 @@ mod tests {
         assert_eq!(sandbox_name(&agent), Some("coder"));
         let sandbox: Row = [("name".to_owned(), "coder".to_owned())].into();
         assert_eq!(sandbox_name(&sandbox), Some("coder"));
+    }
+
+    /// An observation of a mutable input, such as an exposure's URL, is
+    /// unknown in a plan that changes the input in place and carried in one
+    /// that doesn't.
+    #[test]
+    fn an_observation_of_a_changed_input_is_unknown_until_applied() {
+        let definition = Definition::new("sandbox", &["name", "services"], &["services"])
+            .computed("urls", crate::carry_prior)
+            .unknown_when_changed("urls", "services");
+        let known = |value: &str| Value::Value(value.to_owned());
+        let state = |services: &str| -> State {
+            [
+                ("id".to_owned(), known("sandbox/1")),
+                ("name".to_owned(), known("assistant")),
+                ("services".to_owned(), known(services)),
+                ("urls".to_owned(), known(r#"{"web":"http://web/"}"#)),
+            ]
+            .into()
+        };
+        let prior = state(r#"[{"name":"web","target_port":8080}]"#);
+        let changed = state(r#"[{"name":"web","target_port":9090}]"#);
+        let (planned, replacements) = plan_update(&definition, &prior, changed);
+        assert_eq!(planned["urls"], Value::Unknown);
+        assert!(replacements.is_empty());
+        let (planned, _) = plan_update(&definition, &prior, prior.clone());
+        assert_eq!(planned["urls"], prior["urls"]);
     }
 
     /// A computed observation that asks for replacement, such as an exited

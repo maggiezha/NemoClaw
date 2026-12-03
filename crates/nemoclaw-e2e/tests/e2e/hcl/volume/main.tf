@@ -10,7 +10,7 @@
 # tofu test removes them when the case ends.
 
 terraform {
-  required_version = "= 1.12.12"
+  required_version = "= 1.13.10"
   required_providers {
     docker = {
       source = "kreuzwerker/docker"
@@ -59,7 +59,7 @@ locals {
 }
 
 provider "docker" {
-  host = local.document.spec.gateway.engine
+  host = local.document.spec.gateway.target.docker.engine
 }
 
 resource "docker_volume" "mounted" {
@@ -112,4 +112,9 @@ resource "docker_container" "owner" {
       error_message = "Cannot give the ${each.key} volume to ${var.owner}."
     }
   }
+}
+
+output "files" {
+  description = "The files written in each volume, as var.files names them, for checks of what an agent reads from them."
+  value       = var.files
 }

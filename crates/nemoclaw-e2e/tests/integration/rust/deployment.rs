@@ -21,7 +21,7 @@ async fn cli_terminal_outputs_preserve_lifecycle_and_json_contract() {
         include_str!("../../../../nemoclaw-sdk/tests/fixtures/config/local.yaml").as_bytes(),
     )
     .unwrap();
-    *document.spec.gateway.endpoint_mut() = fixture.endpoint.clone();
+    nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
     let _image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
     let input = directory.path().join("deployment.yaml");
     let state = directory.path().join("state");
@@ -111,7 +111,7 @@ async fn gateway_change_between_plan_and_apply_preserves_resources_and_allows_te
         include_str!("../../../../nemoclaw-sdk/tests/fixtures/config/local.yaml").as_bytes(),
     )
     .unwrap();
-    *document.spec.gateway.endpoint_mut() = fixture.endpoint.clone();
+    nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
     let _image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
     let cancel = CancellationToken::new();
     let deployment = Deployment::new(directory.path(), &bundle);
@@ -132,9 +132,9 @@ async fn gateway_change_between_plan_and_apply_preserves_resources_and_allows_te
         "{error}"
     );
     assert!(
-        error.to_string().contains(
-            "gateway compute driver is podman, but spec.gateway.runtime.provider is docker"
-        ),
+        error
+            .to_string()
+            .contains("gateway compute driver is podman, but spec.gateway.target selects docker"),
         "{error}"
     );
     assert_eq!(fixture.state.lock().unwrap().effects, effects);
@@ -177,7 +177,7 @@ async fn interrupted_create_preserves_pending_targets_allows_unrelated_intent_an
         include_str!("../../../../nemoclaw-sdk/tests/fixtures/config/local.yaml").as_bytes(),
     )
     .unwrap();
-    *document.spec.gateway.endpoint_mut() = fixture.endpoint.clone();
+    nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
     let _image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
     let deployment = Deployment::new(directory.path(), &bundle);
     let cancel = CancellationToken::new();
@@ -213,12 +213,80 @@ async fn interrupted_create_preserves_pending_targets_allows_unrelated_intent_an
     assert!(fixture.state.lock().unwrap().workspaces.is_empty());
 }
 
+/// OpenShell validates a sandbox create before it stores anything, so the
+/// provider's report of an `InvalidArgument` rejection, carried through
+/// OpenTofu, leaves no pending creation behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a verified NEMOCLAW_TEST_BUNDLE; isolated gateway fixture"]
+async fn an_invalid_sandbox_create_leaves_a_deployment_that_can_be_corrected_and_destroyed() {
+    let bundle = PathBuf::from(std::env::var_os("NEMOCLAW_TEST_BUNDLE").unwrap());
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::start().await;
+    let mut document = Document::parse(
+        include_str!("../../../../nemoclaw-sdk/tests/fixtures/config/local.yaml").as_bytes(),
+    )
+    .unwrap();
+    nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
+    let _image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
+    let deployment = Deployment::new(directory.path(), &bundle);
+    let cancel = CancellationToken::new();
+    fixture.state.lock().unwrap().reject_rpc = Some((
+        "CreateSandbox",
+        tonic::Code::InvalidArgument,
+        "network policy key uses a reserved prefix".into(),
+    ));
+    let error = deployment.apply(&document, &cancel).await.unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            nemoclaw_sdk::Error::Execution { uncreated: Some(uncreated), .. }
+                if uncreated.len() == 1 && uncreated[0].starts_with("openshell_sandbox.")
+        ),
+        "only the sandbox create is reported as having made nothing: {error:?}"
+    );
+    fixture.state.lock().unwrap().reject_rpc = None;
+    deployment
+        .plan_destroy(&cancel)
+        .await
+        .expect("no pending creation holds destroy back");
+    // A pending creation would require the sandbox's original policy.
+    let mut corrected = document.clone();
+    corrected
+        .spec
+        .sandboxes
+        .get_mut("assistant")
+        .unwrap()
+        .network
+        .grants
+        .insert(
+            "docs".into(),
+            serde_json::from_value(serde_json::json!({"endpoints": [{
+                "host": "docs.example.com", "port": 443, "protocol": "rest", "enforcement": "enforce",
+                "rules": [{"allow": {"method": "GET", "path": "/**"}}]
+            }]}))
+            .unwrap(),
+        );
+    deployment
+        .apply(&corrected, &cancel)
+        .await
+        .expect("the corrected configuration applies");
+    assert_eq!(fixture.state.lock().unwrap().sandboxes.len(), 1);
+    assert_eq!(
+        deployment.destroy(&cancel).await.unwrap().outcome,
+        Outcome::Destroyed
+    );
+    let state = fixture.state.lock().unwrap();
+    assert!(state.sandboxes.is_empty());
+    assert!(state.workspaces.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a verified NEMOCLAW_TEST_BUNDLE; isolated gateway fixture"]
 async fn shell_restriction_and_restore_replace_only_the_target_sandbox() {
-    let mut document =
-        Document::parse(include_str!("../../../../../examples/fabric-openclaw.yaml").as_bytes())
-            .unwrap();
+    let mut document = Document::parse(
+        include_str!("../../../../../examples/agents/fabric-openclaw.yaml").as_bytes(),
+    )
+    .unwrap();
     // Tool names belong to the adapter, not the SDK or the gateway fixture.
     document
         .spec
@@ -226,13 +294,13 @@ async fn shell_restriction_and_restore_replace_only_the_target_sandbox() {
         .get_mut("assistant")
         .unwrap()
         .agent
-        .tools = Some(nemoclaw_sdk::config::AgentTools {
-        allow: vec![
-            "fixture.file-read".into(),
-            "fixture.shell-launch".into(),
-            "fixture.lookup".into(),
-        ],
-    });
+        .tools = serde_json::json!({"enabled": [
+        "fixture.file-read",
+        "fixture.shell-launch",
+        "fixture.lookup",
+    ]})
+    .as_object()
+    .cloned();
     let mut reader = document.spec.sandboxes["assistant"].clone();
     reader.agent.name = "reader".into();
     // An exposure on the unrelated sandbox gives the gateway a service endpoint
@@ -251,8 +319,9 @@ async fn shell_restriction_and_restore_replace_only_the_target_sandbox() {
         .agent
         .tools
         .as_mut()
+        .and_then(|tools| tools.get_mut("enabled"))
+        .and_then(serde_json::Value::as_array_mut)
         .unwrap()
-        .allow
         .retain(|tool| tool != "fixture.shell-launch");
     let target = format!("{}/assistant", lifecycle.document.workspace());
 
@@ -367,18 +436,20 @@ async fn shell_restriction_and_restore_replace_only_the_target_sandbox() {
 /// One document carries the authored settings that export must reproduce:
 /// web search and API integrations, an authored inference API, native harness
 /// settings, network grants, service exposures, and a second sandbox's tool
-/// limit. The bundle's CLI exports what the SDK applied, and reapplying the
-/// export changes nothing. Each kind of observed drift then stops plan and
-/// export without gateway effects or a change to saved state.
+/// limit and middleware binding. The bundle's CLI exports what the SDK
+/// applied, and reapplying the export changes nothing. Each kind of observed
+/// drift stops plan and export without gateway effects or a change to saved
+/// state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires a verified NEMOCLAW_TEST_BUNDLE"]
 async fn authored_settings_survive_cli_export_and_drift_stops_plan_and_export() {
-    let mut document =
-        Document::parse(include_str!("../../../../../examples/fabric-openclaw.yaml").as_bytes())
-            .unwrap();
+    let mut document = Document::parse(
+        include_str!("../../../../../examples/agents/fabric-openclaw.yaml").as_bytes(),
+    )
+    .unwrap();
     document.spec.integrations = serde_json::from_value(serde_json::json!({
         "search": {"kind":"webSearch", "provider":"tavily", "credential":{"env":"SEARCH_KEY"}},
-        "bookings": {"kind":"api", "endpoint":"https://bookings.example.com/mcp",
+        "bookings": {"kind":"api", "endpoints":["https://bookings.example.com/mcp"],
             "credential":{"env":"BOOKINGS_API_KEY"}}
     }))
     .unwrap();
@@ -390,16 +461,31 @@ async fn authored_settings_survive_cli_export_and_drift_stops_plan_and_export() 
         .api = Some(nemoclaw_sdk::config::InferenceApi::OpenaiCompletions);
     let mut reader = document.spec.sandboxes["assistant"].clone();
     reader.agent.name = "reader".into();
-    reader.agent.tools = Some(nemoclaw_sdk::config::AgentTools {
-        allow: vec!["read".into()],
-    });
+    reader.agent.tools = serde_json::json!({"enabled": ["read"]})
+        .as_object()
+        .cloned();
+    reader.network = serde_json::from_value(serde_json::json!({
+        "policy": {"explicit": {
+            "version": 1,
+            "network_policies": {"docs": {"name": "docs", "endpoints": [{
+                "host": "docs.example.com", "port": 443,
+                "protocol": "rest", "enforcement": "enforce",
+                "rules": [{"allow": {"method": "GET", "path": "/**"}}]
+            }], "binaries": [{"path": "/usr/bin/curl"}]}},
+            "network_middlewares": {"guard": {
+                "name": "Authored guard", "middleware": "decision-guard",
+                "order": 10, "on_error": "fail_closed",
+                "config": {"mode": "block", "terms": ["forbidden"]},
+                "endpoints": {"include": ["docs.example.com"],
+                    "exclude": ["trusted.example.com"]}
+            }}
+        }}
+    }))
+    .unwrap();
     let sandbox = document.spec.sandboxes.get_mut("assistant").unwrap();
     sandbox.agent.integration_refs = vec!["search".into(), "bookings".into()];
-    sandbox.harness.as_mut().unwrap().settings = Some(
-        serde_json::from_value(serde_json::json!({"native_config":{"tools":{"toolSearch":
-            {"mode":"tools","searchDefaultLimit":8,"maxSearchLimit":20}}}}))
-        .unwrap(),
-    );
+    sandbox.harness.as_mut().unwrap().settings =
+        Some(serde_json::from_value(serde_json::json!({"tools":{"toolSearch":true}})).unwrap());
     sandbox.network = serde_json::from_value(serde_json::json!({
         "tier": "isolated",
         "grants": {"docs": {"endpoints": [{
@@ -470,6 +556,196 @@ async fn authored_settings_survive_cli_export_and_drift_stops_plan_and_export() 
     lifecycle.destroy();
 }
 
+/// A changed, added, or removed service exposure updates the sandbox in
+/// place: the sandbox and its agent keep running, and apply reports the URLs
+/// of the declared endpoints. The provider's sandbox contract scenario checks
+/// the endpoints the gateway holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a verified NEMOCLAW_TEST_BUNDLE"]
+async fn changed_service_exposures_keep_the_sandbox_and_its_agent() {
+    let mut document = Document::parse(
+        include_str!("../../../../../examples/agents/fabric-openclaw.yaml").as_bytes(),
+    )
+    .unwrap();
+    let exposures = |value| serde_json::from_value(value).unwrap();
+    document
+        .spec
+        .sandboxes
+        .get_mut("assistant")
+        .unwrap()
+        .service_exposures = exposures(serde_json::json!({
+        "dashboard": {"targetPort": 18800},
+        "api": {"targetPort": 8642}
+    }));
+    let lifecycle = Lifecycle::start(&document.yaml().unwrap()).await;
+    lifecycle.apply().await;
+    let (created, starts) = {
+        let state = lifecycle.fixture.state.lock().unwrap();
+        (state.created_sandboxes.len(), state.fabric_starts.clone())
+    };
+    let mut changed = lifecycle.document.clone();
+    changed
+        .spec
+        .sandboxes
+        .get_mut("assistant")
+        .unwrap()
+        .service_exposures = exposures(serde_json::json!({
+        "dashboard": {"targetPort": 18801},
+        "web": {"targetPort": 3000, "authorizationMode": "BEARER_PASSTHROUGH"}
+    }));
+    let applied = lifecycle
+        .deployment
+        .apply(&changed, &lifecycle.cancel)
+        .await
+        .unwrap();
+    {
+        let state = lifecycle.fixture.state.lock().unwrap();
+        assert_eq!(
+            state.created_sandboxes.len(),
+            created,
+            "the change replaced the sandbox"
+        );
+        assert_eq!(
+            state.fabric_starts, starts,
+            "the change restarted the agent"
+        );
+    }
+    let workspace = lifecycle.document.workspace();
+    let url =
+        |service: &str| format!("http://{workspace}--assistant--{service}.services.fixture.test/");
+    let expected: BTreeMap<_, _> = [(
+        "assistant".to_owned(),
+        [("dashboard", url("dashboard")), ("web", url("web"))]
+            .map(|(service, url)| (service.to_owned(), url))
+            .into(),
+    )]
+    .into();
+    assert_eq!(applied.service_urls, expected);
+    lifecycle.destroy();
+}
+
+/// A changed network grant updates the running sandbox's policy in place:
+/// apply updates the sandbox rather than replacing it, the agent keeps
+/// running, the gateway holds the new grant as the sandbox's next policy
+/// revision, and export reproduces the changed document. The provider's
+/// sandbox contract scenario covers which policy changes replace a sandbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a verified NEMOCLAW_TEST_BUNDLE"]
+async fn changed_network_grants_keep_the_sandbox_and_its_agent() {
+    let mut document = Document::parse(
+        include_str!("../../../../../examples/agents/fabric-openclaw.yaml").as_bytes(),
+    )
+    .unwrap();
+    let network = |path: &str| {
+        serde_json::from_value(serde_json::json!({
+            "tier": "isolated",
+            "grants": {"docs": {"endpoints": [{
+                "host": "docs.example.com", "port": 443, "protocol": "rest",
+                "enforcement": "enforce", "rules": [{"allow": {"method": "GET", "path": path}}]
+            }]}}
+        }))
+        .unwrap()
+    };
+    document
+        .spec
+        .sandboxes
+        .get_mut("assistant")
+        .unwrap()
+        .network = network("/docs/**");
+    let lifecycle = Lifecycle::start(&document.yaml().unwrap()).await;
+    lifecycle.apply().await;
+    let key = format!("{}/assistant", lifecycle.document.workspace());
+    let (created, starts) = {
+        let state = lifecycle.fixture.state.lock().unwrap();
+        (state.created_sandboxes.len(), state.fabric_starts.clone())
+    };
+    let mut changed = lifecycle.document.clone();
+    changed.spec.sandboxes.get_mut("assistant").unwrap().network = network("/reference/**");
+    lifecycle.resource_events.lock().unwrap().clear();
+    lifecycle
+        .deployment
+        .apply(&changed, &lifecycle.cancel)
+        .await
+        .unwrap();
+    assert!(
+        lifecycle
+            .resource_events
+            .lock()
+            .unwrap()
+            .contains(&("sandbox", "update", "complete")),
+        "{:?}",
+        lifecycle.resource_events.lock().unwrap()
+    );
+    {
+        let state = lifecycle.fixture.state.lock().unwrap();
+        assert_eq!(
+            state.created_sandboxes.len(),
+            created,
+            "the change replaced the sandbox"
+        );
+        assert_eq!(
+            state.fabric_starts, starts,
+            "the change restarted the agent"
+        );
+        let id = &state.sandboxes[&key].metadata.as_ref().unwrap().id;
+        let policy = state.policy_revisions[id]
+            .last()
+            .unwrap()
+            .policy
+            .clone()
+            .unwrap();
+        let rule = &policy.network_policies["docs"].endpoints[0].rules[0];
+        assert_eq!(rule.allow.as_ref().unwrap().path, "/reference/**");
+    }
+    assert_eq!(
+        lifecycle
+            .deployment
+            .export(&lifecycle.cancel)
+            .await
+            .unwrap(),
+        changed
+    );
+    lifecycle.destroy();
+}
+
+/// An explicit policy with an empty `network_policies` map, which grants no
+/// general egress, creates the sandbox with only NemoClaw's managed rule for
+/// its routed inference provider, and export reproduces the document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a verified NEMOCLAW_TEST_BUNDLE"]
+async fn an_explicit_policy_without_network_rules_applies_exports_and_reapplies_unchanged() {
+    let mut document = serde_json::to_value(
+        Document::parse(
+            include_str!("../../../../../examples/features/explicit-policy.yaml").as_bytes(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    *document
+        .pointer_mut("/spec/sandboxes/assistant/network/policy/explicit/network_policies")
+        .unwrap() = serde_json::json!({});
+    let lifecycle = Lifecycle::start(&document.to_string()).await;
+    let effects = lifecycle.apply().await;
+    {
+        let state = lifecycle.fixture.state.lock().unwrap();
+        let key = format!("{}/assistant", lifecycle.document.workspace());
+        let spec = state.sandboxes[&key].spec.as_ref().unwrap();
+        let rules: Vec<_> = spec
+            .policy
+            .as_ref()
+            .unwrap()
+            .network_policies
+            .keys()
+            .collect();
+        assert!(
+            matches!(rules.as_slice(), [rule] if rule.starts_with("nemoclaw-inference-local-")),
+            "{rules:?}"
+        );
+    }
+    lifecycle.export_and_reapply_unchanged(effects).await;
+    lifecycle.destroy();
+}
+
 /// Progress events that the deployment's callback records.
 type Recorded<T> = std::sync::Arc<std::sync::Mutex<Vec<T>>>;
 
@@ -502,7 +778,7 @@ impl Lifecycle {
     pub(crate) async fn start(input: &str) -> Self {
         let fixture = Fixture::start().await;
         let mut document = Document::parse(input.as_bytes()).unwrap();
-        *document.spec.gateway.endpoint_mut() = fixture.endpoint.clone();
+        nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
         let image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
         let bundle =
             PathBuf::from(std::env::var_os("NEMOCLAW_TEST_BUNDLE").expect("explicit bundle path"));
@@ -634,8 +910,12 @@ impl Lifecycle {
         type Drift = fn(&mut nemoclaw_e2e::openshell::State, &str);
         let drifts: [(&str, Drift); 4] = [
             ("search profile without endpoints", |state, _| {
+                // A web search registers an API profile named after it.
                 for profile in state.profiles.values_mut() {
-                    if nemoclaw_sdk::config::SearchProvider::from_profile(&profile.id).is_some() {
+                    if ["nemoclaw-api-brave-search-", "nemoclaw-api-tavily-search-"]
+                        .iter()
+                        .any(|prefix| profile.id.starts_with(prefix))
+                    {
                         profile.endpoints.clear();
                     }
                 }
@@ -719,7 +999,7 @@ async fn failed_first_apply_can_destroy_bound_resources_without_successful_reapp
         include_str!("../../../../nemoclaw-sdk/tests/fixtures/config/local.yaml").as_bytes(),
     )
     .unwrap();
-    *document.spec.gateway.endpoint_mut() = fixture.endpoint.clone();
+    nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
     let _image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
     fixture.state.lock().unwrap().exec_exit = 1;
     let deployment = Deployment::new(directory.path(), &bundle);
@@ -786,7 +1066,7 @@ async fn cli_redaction_withholds_short_and_colliding_credentials() {
         include_str!("../../../../nemoclaw-sdk/tests/fixtures/config/local.yaml").as_bytes(),
     )
     .unwrap();
-    *document.spec.gateway.endpoint_mut() = fixture.endpoint.clone();
+    nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
     let _image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
     let provider = document.spec.inference_providers.get_mut("local").unwrap();
     provider.endpoint = "https://127.0.0.1:9/v1".into();
@@ -900,10 +1180,10 @@ async fn rejected_policy_fails_promptly_with_context_and_allows_recovery_or_dest
         let directory = tempfile::tempdir().unwrap();
         let fixture = Fixture::start().await;
         let mut document = Document::parse(
-            include_str!("../../../../../examples/explicit-policy.yaml").as_bytes(),
+            include_str!("../../../../../examples/features/explicit-policy.yaml").as_bytes(),
         )
         .unwrap();
-        *document.spec.gateway.endpoint_mut() = fixture.endpoint.clone();
+        nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
         let _image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
         let name = "assistant";
         {
@@ -1015,7 +1295,7 @@ async fn a_sandbox_startup_failure_is_reported_safely_retained_and_recovered() {
         include_str!("../../../../nemoclaw-sdk/tests/fixtures/config/local.yaml").as_bytes(),
     )
     .unwrap();
-    *document.spec.gateway.endpoint_mut() = fixture.endpoint.clone();
+    nemoclaw_e2e::point_gateway_at(&mut document, &fixture.endpoint);
     let _image_engine = nemoclaw_e2e::image_runtime::engine(&mut document).await;
     let input = directory.path().join("input.yaml");
     fs::write(&input, document.yaml().unwrap()).unwrap();

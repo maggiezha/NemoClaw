@@ -13,11 +13,11 @@ metadata:
 spec:
   gateway:
     management: managed
-    runtime:
-      provider: docker
-    endpoint: http://127.0.0.1:17681
-    engine: unix:///var/run/docker.sock
-    networkCIDR: 172.20.0.0/24
+    target:
+      docker:
+        port: 17681
+        engine: unix:///var/run/docker.sock
+        networkCIDR: 172.20.0.0/24
   services:
     ollama-server:
       kind: ollama
@@ -41,6 +41,8 @@ spec:
       serviceRef: ollama-server
   sandboxes:
     assistant:
+      image:
+        ref: nc-fabric@sha256:0000000000000000000000000000000000000000000000000000000000000000
       harness:
         kind: nvidia.fabric.openclaw
       network:
@@ -54,6 +56,8 @@ spec:
               overrides:
                 model: nvidia/nemotron-3.5-super-vl-120b-a12b
     researcher:
+      image:
+        ref: nc-fabric-hermes@sha256:0000000000000000000000000000000000000000000000000000000000000000
       harness:
         kind: nvidia.fabric.hermes
       network:

@@ -18,7 +18,7 @@ use std::{
 
 const NAME: &str = "nc-0123456789abcdef-gateway";
 const OWNER: &str = "302ff5e1-088d-42ce-959f-4ff4c3570c13";
-const IMAGE: &str = "ghcr.io/nvidia/openshell/gateway@sha256:9b94165a3dbcf6d454b822e5b21f371f168c44155c8fa1d6dd55ba091a041d1f";
+const IMAGE: &str = "quay.io/ai-openshell/gateway@sha256:9ee945079d1f9b784d59232ba38e133b9b2797b821dc5cadb4abfccb51902f1d";
 
 async fn docker_engine() -> (Fixture, Arc<Mutex<Engine>>) {
     let engine = Arc::new(Mutex::new(Engine::default()));
@@ -41,7 +41,7 @@ fn configure(workspace: &TofuWorkspace, engine: &str, generation: &str) {
         format!(
             r#"terraform {{
   required_providers {{
-    openshell = {{ source = "registry.opentofu.org/nvidia/openshell" }}
+    openshell = {{ source = "nvidia.github.io/nemoclaw/openshell" }}
   }}
 }}
 provider "openshell" {{}}
