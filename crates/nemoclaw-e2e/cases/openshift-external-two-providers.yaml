@@ -5,8 +5,9 @@
 # OpenShift, with two hosted providers: an OpenClaw agent whose default route
 # uses a hosted OpenAI-compatible endpoint and whose second route uses NVIDIA,
 # and a Hermes agent on NVIDIA. Each sandbox names the runner's metadata bundle image.
-# The runner points the gateway and both inference endpoints at its fixtures,
-# without the gateway's credential and TLS.
+# The runner points the gateway and both inference endpoints at its fixtures:
+# the gateway's TLS listener, whose CA and client certificate the TLS
+# variables name, which requires the credential as a bearer token.
 apiVersion: nemoclaw.nvidia.com/v1alpha1
 kind: NemoClawConfig
 metadata:
@@ -48,7 +49,7 @@ spec:
     assistant:
       image:
         metadata: {env: NEMOCLAW_AGENT_IMAGE_METADATA}
-        ref: fixture/agent@sha256:82647e30e31190c60c0e42655b84fc04cd869ae08734838b51ddc6f977f9abed
+        ref: fixture/agent@sha256:06555a1ca2f045b2e5ee3b0ab52da1027f72cab60a9152981d808c5e59b1ec49
       network:
         tier: isolated
       harness:
@@ -59,7 +60,7 @@ spec:
     researcher:
       image:
         metadata: {env: NEMOCLAW_AGENT_IMAGE_METADATA}
-        ref: fixture/agent@sha256:82647e30e31190c60c0e42655b84fc04cd869ae08734838b51ddc6f977f9abed
+        ref: fixture/agent@sha256:06555a1ca2f045b2e5ee3b0ab52da1027f72cab60a9152981d808c5e59b1ec49
       network:
         tier: isolated
       harness:

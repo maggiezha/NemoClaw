@@ -67,7 +67,7 @@ fn platforms(target: &Value) -> Vec<String> {
 
 #[test]
 fn agent_builds_default_to_the_host_platform_and_reject_others() {
-    let Some(output) = bake(None, &["dummy"]) else {
+    let Some(output) = bake(None, &["dummy", "release-agents", "runtimes"]) else {
         return;
     };
     assert!(
@@ -77,6 +77,30 @@ fn agent_builds_default_to_the_host_platform_and_reject_others() {
     );
     let plan: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(platforms(&plan["target"]["dummy"]), [host_platform()]);
+    let agents: BTreeSet<_> = plan["group"]["release-agents"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        agents,
+        BTreeSet::from(["deepagents", "hermes", "openclaw"]),
+        "release-agents must list only the public release harnesses"
+    );
+    let baked: BTreeSet<_> = plan["group"]["runtimes"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|name| name.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        baked,
+        nemoclaw_build::release_assessment::release::RELEASE_RUNTIMES
+            .into_iter()
+            .collect(),
+        "the release assessment must cover every runtime Bake ships"
+    );
     let rejected = bake(Some("linux/riscv64"), &["dummy"]).unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("AGENT_PLATFORM"));

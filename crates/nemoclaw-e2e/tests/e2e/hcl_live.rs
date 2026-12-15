@@ -6,7 +6,8 @@
 //! run `probe` from this binary once per target through `tests/e2e/hcl/verifier`.
 //! OpenTofu installs providers that a case's own modules use, such as Helm for
 //! a kind case's fixtures, from the bundle. A kind case's `tests/e2e/hcl/kind`
-//! module runs `issuer` once for its existing OIDC issuer, and
+//! module runs `issuer` once for its existing OIDC issuer, and `gateway_ca`
+//! once for the CA of an external gateway it installed, and
 //! `tests/e2e/hcl/admission` runs `admission` to refuse, then allow,
 //! StatefulSets in a kind case's namespace. For `docker-dummy`, `case` also
 //! serves the external middleware and HTTP effect recorder that the case's
@@ -35,6 +36,68 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+
+/// Keep cancellation handling outside the scenario's process. Its local-exec
+/// commands must finish saving state before another step attempts destroy.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "live: supervises one HCL case and records whether cleanup can proceed"]
+async fn supervised_case() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio::signal::unix::{SignalKind, signal};
+    let run = PathBuf::from(var("NEMOCLAW_HCL_RUN").unwrap());
+    let reports = run.join("reports");
+    fs::create_dir_all(&reports).unwrap();
+    let receipt = |started, stopped| {
+        let mut file = tempfile::NamedTempFile::new_in(&reports).unwrap();
+        serde_json::to_writer(&mut file, &json!({"started":started,"stopped":stopped})).unwrap();
+        file.persist(reports.join("processes.json")).unwrap();
+    };
+    // Fail closed if the supervisor itself is killed before it can confirm
+    // shutdown; never turn missing or partial evidence into permission to clean.
+    receipt(true, false);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let remaining = var("NEMOCLAW_HCL_DEADLINE")
+        .map(|value| {
+            Duration::from_secs(
+                value
+                    .parse::<u64>()
+                    .expect("a Unix deadline")
+                    .saturating_sub(now),
+            )
+        })
+        .unwrap_or(Duration::from_secs(45 * 60));
+    let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+    let mut terminate = signal(SignalKind::terminate()).unwrap();
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command.args(["hcl_live::case", "--exact", "--ignored", "--nocapture"]);
+    let outcome = nemoclaw_build::ci::supervised::run(
+        &mut command,
+        remaining,
+        Duration::from_secs(120),
+        async {
+            tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} }
+        },
+    )
+    .await
+    .expect("cannot supervise live case; preserve this run");
+    receipt(outcome.started, outcome.stopped);
+    assert!(
+        outcome.stopped,
+        "command shutdown unconfirmed; preserve this run"
+    );
+    assert!(
+        !outcome.interrupted,
+        "live case interrupted or its execution window expired"
+    );
+    assert!(
+        outcome.status.is_some_and(|status| status.success()),
+        "live case failed"
+    );
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "live: needs NEMOCLAW_TEST_BUNDLE, NEMOCLAW_HCL_CASE, NEMOCLAW_HCL_RUN, Docker, and the case's images and credentials"]
@@ -328,8 +391,15 @@ fn retained_cleanup() {
     assert_eq!(var("NEMOCLAW_HCL_PERSISTENT").as_deref(), Ok("true"));
     let document =
         Document::parse(fs::File::open(var("NEMOCLAW_HCL_DOCUMENT").unwrap()).unwrap()).unwrap();
-    nemoclaw_build::ci::live::remove_retained(|| Command::new("docker"), &document.metadata.uid)
-        .expect("retained Docker cleanup failed");
+    // A cancelled run's containers still run, and its gateway can have left sandboxes.
+    let force = var("NEMOCLAW_HCL_FORCE").as_deref() == Ok("true");
+    let (uid, workspace) = (&document.metadata.uid, document.workspace());
+    let owner = format!("label=nemoclaw.nvidia.com/uid={uid}");
+    let sandbox = format!("label=openshell.ai/sandbox-namespace={workspace}-gateway");
+    for filter in [sandbox, owner] {
+        nemoclaw_build::ci::live::remove_retained(|| Command::new("docker"), &filter, force)
+            .expect("retained Docker cleanup failed");
+    }
 }
 
 fn docker(args: &[&str]) -> String {
@@ -367,6 +437,14 @@ fn docker_cleanup() {
             && rows[0]["State"]["ExitCode"] == 0;
     }
     let volumes = nemoclaw_e2e::state::docker_volumes(&run.join("deployment"));
+    if volumes.is_err() {
+        fs::write(
+            run.join("reports/cleanup.json"),
+            json!({"succeeded":false,"state":"unavailable"}).to_string(),
+        )
+        .unwrap();
+    }
+    let volumes = volumes.expect("deployment state unavailable; preserve this run");
     for (kind, expected) in [
         ("volume", volumes),
         ("network", vec![format!("{workspace}-network")]),
@@ -1036,6 +1114,51 @@ fn issuer() {
         .unwrap()
         .write_all(material.token(i64::try_from(now).unwrap()).as_bytes())
         .unwrap();
+}
+
+/// Hand a kind case the CA of the external gateway that its kind module
+/// installed, as an operator hands it to clients: read `ca.crt` from the
+/// Secret that the chart's PKI job wrote, in the kubeconfig's current context,
+/// write it to a private file, and write that file's path to the private
+/// credentials file that the cli and verifier modules export as the case's
+/// `tls.ca` variable.
+#[tokio::test]
+#[ignore = "run by tests/e2e/hcl/kind for a case with an external gateway"]
+async fn gateway_ca() {
+    use k8s_openapi::api::core::v1::Secret;
+    let input = |name: &str| var(format!("NEMOCLAW_HCL_{name}")).unwrap();
+    let kubeconfig = PathBuf::from(input("KUBECONFIG"));
+    let context = kube::config::Kubeconfig::read_from(&kubeconfig)
+        .unwrap()
+        .current_context
+        .expect("the case's kubeconfig selects its cluster");
+    let target = nemoclaw_sdk::kubernetes::ClusterTarget {
+        kubeconfig,
+        context,
+    };
+    let client = nemoclaw_sdk::kubernetes::connect(&target).await.unwrap();
+    let secret = kube::Api::<Secret>::namespaced(client, &input("NAMESPACE"))
+        .get(&input("SECRET"))
+        .await
+        .unwrap();
+    let ca = secret
+        .data
+        .and_then(|mut data| data.remove("ca.crt"))
+        .expect("the chart's PKI job wrote the gateway's CA");
+    let private = |path: &Path, bytes: &[u8]| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = fs::OpenOptions::new();
+        file.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+        file.open(path).unwrap().write_all(bytes).unwrap();
+    };
+    let path = PathBuf::from(input("CA"));
+    private(&path, &ca.0);
+    private(
+        Path::new(&input("CREDENTIAL")),
+        path.to_str().unwrap().as_bytes(),
+    );
 }
 
 /// The message of the admission policy that `admission` creates: one word, so

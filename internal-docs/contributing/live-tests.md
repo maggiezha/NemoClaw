@@ -21,7 +21,9 @@ cargo ci live-kind
 
 The runner builds OpenClaw, exports its metadata bundle, loads it by digest, and installs the pinned Agent Sandbox prerequisite.
 Meanwhile, the node pulls the pinned OpenShell gateway, supervisor, and sandbox images and the development issuer's image, so that no scenario's time includes those pulls.
-It then runs two [HCL E2E scenarios](#hcl-e2e-scenarios), one after the other, each in new namespaces.
+It then runs three [HCL E2E scenarios](#hcl-e2e-scenarios), one after the other, each in new namespaces.
+The cases use caller-provisioned PVC subpaths for `/sandbox/artifacts`, `/sandbox/workspace`, and `/sandbox/.cache`; they do not qualify OpenShell's default workspace volume.
+The default volume can expose a world-writable `/sandbox` without sticky protection, which OpenClaw 2026.11.13 refuses even with `TMPDIR=/tmp` when Fabric keeps agent state beneath it.
 
 The `kind-kubernetes-development` scenario deploys one agent with the `kubernetes` target and the `development` authentication profile, whose tokens the SDK issues.
 Its CLI runs with an empty `PATH`, so no Helm executable can stand in for the bundled Helm provider.
@@ -34,7 +36,8 @@ Destroy must then keep only the gateway's storage.
 Next, a `ValidatingAdmissionPolicy` that the `hcl_live::admission` probe creates refuses StatefulSets in the deployment's namespace, so an apply fails after Helm stored the gateway release.
 That apply must fail with the refusal, and once the probe removes the policy, no record of the release may remain and the state must not bind it (#14155).
 Another apply must then reuse that storage, refreshing rather than creating it again, so the namespace, encryption key, and claims kept their identity, and the agent must answer again.
-The runner deletes the cluster with the redeployed deployment.
+Marker files written to `/sandbox/artifacts` and `/sandbox/workspace` before destroy must survive in the replacement sandbox.
+The scenario destroys the redeployed workload before fixture cleanup, then the runner deletes the cluster.
 That a gateway trusts only the deployment's own issuer is a [contract check](integration-tests.md#openshell-provider-contract) of the rendered chart.
 
 The `kind-kubernetes-oidc` scenario deploys two agents, `assistant` and `researcher`, in a namespace that carries OpenShift's UID range, each sandbox granting one endpoint named for it so that no two have the same policy.
@@ -43,11 +46,12 @@ The `openshift-oidc` scenario deploys the same agents with `openshift` on [OpenS
 Before the scenario, `cargo ci live-kind` starts a pinned registry that requires a login on the run's kind network and pushes the agent image there under a new image-index digest.
 The node may pull from that registry over HTTP, and its configuration for it holds no credentials, so a pod can pull the image only with a pull Secret.
 The new digest makes the node fetch the index from the registry, although the node already has the image's layers.
-Before its first apply, the `tests/e2e/hcl/kind` module releases a chart twice with the bundled Helm provider, as a platform and an operator would prepare the cluster: once for the namespaces, the pull Secret, and the CA, and once for the stub model and the issuer, whose release waits until both are ready:
+Before its first apply, the `tests/e2e/hcl/kind` module releases a chart twice with the bundled Helm provider, as a platform and an operator would prepare the cluster: once for the namespaces, the pull Secret, and the CA, and once for storage preparation, the stub model, and the issuer. The second release waits for the preparation Jobs and workloads:
 
 - The deployment's namespace, which holds the registry's image pull Secret. For `kind-kubernetes-oidc`, it also has the UID-range annotations its test file supplies, as OpenShift prepares a project, and holds the CA of the existing issuer.
+- One PVC per sandbox, bearing OpenShell's approval labels for the deployment's workspace. A non-root Job creates private subdirectories as the sandbox's UID, after Kubernetes grants that identity access to the volume root through `fsGroup`. On OpenShift, admission assigns the Job's identity and group. The agent mounts only the prepared subdirectories, leaving the image's `/sandbox` permissions intact.
 - A stub model server in its own namespace: the pinned `nginx-unprivileged` image that the development issuer runs, behind a Service named `model` on port 8000. It answers every `POST /v1/chat/completions` with the same streamed chat completion. The inference profile names that Service by its cluster DNS name, without a key, as [Using a Model Server in the Cluster](../../docs/build-deploy/kubernetes.md#using-a-model-server-in-the-cluster) describes.
-- For `kind-kubernetes-oidc`, an existing OIDC issuer in its own namespace: the SDK's development issuer objects, without the NetworkPolicy that admits only a gateway in the issuer's namespace.
+- For `kind-kubernetes-oidc` and `kind-kubernetes-external`, an existing OIDC issuer in its own namespace: the SDK's development issuer objects, without the NetworkPolicy that admits only a gateway in the issuer's namespace.
 
 `hcl_live::issuer` creates the issuer's key material and one token for the case's audience, which is the deployment UID; OpenTofu cannot sign a token.
 The token stays in a private credentials file in the run's `work` directory, which the `cli` and `verifier` modules export as the case's `token.env` variable.
@@ -55,12 +59,21 @@ The gateway uses the `oidc` authentication profile, so the apply and the replies
 The chart's NodePort Service [publishes](../../docs/build-deploy/kubernetes.md#publishing-the-gateway-outside-the-cluster) the gateway at the kind node's address.
 NemoClaw's operations still reach the gateway through the SDK's port-forward; the probe instead dials the node's address with the gateway's client certificate and the token, as another client would, and checks that the gateway's certificate names it.
 Each agent must answer from its recorded runtime with the stub's reply, a plan must report no changes, and destroy must keep only the gateway's storage.
-The test runner then uninstalls both releases, which deletes their namespaces; it does not wait for Kubernetes to finish deleting them.
+The test runner then uninstalls the releases, which deletes their namespaces; it does not wait for Kubernetes to finish deleting them.
+
+The `kind-kubernetes-external` scenario deploys one agent to an external gateway: the pinned OpenShell chart, which the `kind` module releases a third time, in the deployment's namespace, after the issuer is ready, as the gateway's operator would install it.
+The chart's PKI job signs the gateway's certificate for the node's address, the gateway accepts the issuer's tokens and requires no client certificate, as OpenShell's Kubernetes guide sets it up, and the chart's NodePort Service publishes it with its metrics port unpublished.
+Its settings name the pull Secret and allow the agent's prepared storage.
+`hcl_live::gateway_ca` reads the CA from the chart's client Secret, as an operator would hand it to clients, and writes it to a private file, whose path goes to the credentials file for the document's `tls.ca` variable; the issuer's token goes to the one for its `credential` variable.
+NemoClaw has no cluster access in this case: apply, the reply, the plan, and destroy reach the gateway only through its endpoint, verifying its certificate with that CA and sending the token.
+Destroy must keep nothing, because the operator owns the gateway and its storage.
+
 `cargo ci live-kind` binds each case in `cases/` to the cluster's context, a fresh UID and namespace, and the image in the registry.
-A case whose NodePort Service publishes the gateway, as `kind-kubernetes-oidc`'s does, gets the node's address in its `expose.endpoint`; a case without `expose` names no endpoint.
+A case with an external gateway names no context, and the stub model's namespace names the deployment's.
+A case whose NodePort Service publishes the gateway, as `kind-kubernetes-oidc`'s does, or whose external gateway's does, gets the node's address in its endpoint; a managed case without `expose` names no endpoint.
 Its node port stays as the case sets it, in the range's lower band, which Kubernetes leaves for Services that name their port.
 It passes the kubeconfig as `TF_VAR_kubeconfig` and the registry's fixture login as `TF_VAR_pull_credentials`.
-The scenario does not check pod UIDs; kind does not enforce OpenShift security context constraints, and OpenShell runs each sandbox as the range's first UID.
+The kind OIDC scenario checks that sandbox commands run as the range's first UID and can write, read, and delete files in all three mounted directories. This does not qualify OpenShift security context constraints, which kind does not enforce.
 The scenario annotates the namespace itself; don't run it on a cluster that serves the `security.openshift.io` API group, where that would replace the range the cluster assigns.
 These live tests run no model and need no GPU or user registry credentials; the stub's fixed reply does not establish inference or model compatibility.
 
@@ -120,16 +133,15 @@ Run blocks call these modules:
 
 | Case | Runner | Checks |
 |---|---|---|
-| `docker-openclaw-nvidia` | CI / Bundle's `E2E HCL CASE` | OpenClaw on NVIDIA hosted inference; any reply. |
 | `docker-openclaw-v0-parity` | CI / Bundle's `E2E HCL CASE`, and Live / Brev | The [hosted parity](#hosted-nvidia-parity) OpenClaw document; `FOUR`. |
 | `docker-hermes-v0-parity` | CI / Bundle's `E2E HCL CASE` | The hosted parity Hermes document; `FOUR`. |
-| `docker-openclaw-vllm` | Live / HCL, NVIDIA GPU runner | OpenClaw on a [vLLM model](#generic-models) the deployment serves; any reply. |
-| `docker-openclaw-vllm-shared` | Live / HCL, NVIDIA GPU runner | Two OpenClaw agents sharing one vLLM model with bearer authentication; any reply from each. |
+| `docker-openclaw-vllm-shared` | Live / HCL, NVIDIA GPU runner | Two OpenClaw agents sharing one [vLLM model](#generic-models) with bearer authentication; any reply from each. |
 | `docker-openclaw-hermes-ollama` | Live / HCL, NVIDIA GPU runner | OpenClaw on NVIDIA hosted inference, `FOUR`; Hermes on a managed Ollama model, any reply. |
-| `docker-openclaw-hermes-interfaces` | `cargo ci live-docker` | OpenClaw's Control UI and Hermes's API server and dashboard through the reported forward and token, and OpenClaw's and Hermes's terminal UIs through `openshell sandbox exec --tty`, on a stub model that requires the run's key, with replies that name the skills each harness offers from its mounted volumes, Hermes's dashboard opening a skill as its volume holds it, and Hermes's browser chat answering a prompt through `/api/pty`; no token from a token file in the deployment's state or apply's output; OpenClaw, and a second Hermes agent's API server, answering through an `anthropic` provider, which sends the key in `x-api-key`; in OpenClaw's sandbox and the first Hermes sandbox, a writable workspace, skill volumes that are writable or read-only as mounted, and no model key in the environment; in OpenClaw's sandbox, a granted endpoint reached and an undeclared host refused. Then one change to the `claw` and `hermes` agents' instructions replaces both their sandboxes: each agent answers from its new runtime, `hermes-messages` keeps its binding, and each new sandbox keeps the caller's volumes and, for Hermes, its kept native home with the terminal UI's prompt ([Agent Interfaces](#agent-interfaces)). |
+| `docker-openclaw-hermes-interfaces` | `cargo ci live-docker` | OpenClaw's Control UI and Hermes's API server and dashboard through the reported forward and token, and OpenClaw's and Hermes's terminal UIs through `openshell sandbox exec --tty`, on a stub model that requires the run's key, with replies that name the skills each harness offers from its mounted volumes, Hermes's dashboard opening a skill as its volume holds it, and Hermes's browser chat answering a prompt through `/api/pty`; no token from a token file in the deployment's state or apply's output; OpenClaw, and a second Hermes agent's API server, answering through an `anthropic` provider, which sends the key in `x-api-key`; in OpenClaw's sandbox and the first Hermes sandbox, a writable workspace, writable skill volumes, and no model key in the environment; in OpenClaw's sandbox, a granted endpoint reached. Then one change to the `claw` and `hermes` agents' instructions replaces both their sandboxes: each agent answers from its new runtime, `hermes-messages` keeps its binding, and each new sandbox keeps the caller's volumes and, for Hermes, its kept native home with the terminal UI's prompt ([Agent Interfaces](#agent-interfaces)). |
 | `docker-dummy` | `cargo ci live-docker` | The [dummy agent](#dummy-agent-lifecycle); its configured reply before and after a redeploy that reuses the gateway's storage, a workspace file on a named volume that survives the destroy and redeploy, and sandbox requests that an external middleware allows, denies, fails on (blocked by the fail-closed binding), or, for an excluded destination, never sees. |
 | `kind-kubernetes-development` | `cargo ci live-kind` | One agent with the `kubernetes` target and the development authentication profile [on kind](#kubernetes-gateway-without-the-helm-cli), applied with no `PATH`; it answers with the stub's reply before and after a redeploy that reuses the gateway's storage, and its sandbox's explicit policy lets `python3` reach the stub's `/health` and refuses an undeclared in-cluster address. |
 | `kind-kubernetes-oidc` | `cargo ci live-kind` | Two agents [on kind](#kubernetes-gateway-without-the-helm-cli) in a namespace with OpenShift's UID range, from a private registry's image, behind a gateway that accepts an existing OIDC issuer's tokens and that the chart's NodePort Service publishes at the node's address; apply goes through the port-forward, and each agent answers the stub's reply through the published address. |
+| `kind-kubernetes-external` | `cargo ci live-kind` | One agent [on kind](#kubernetes-gateway-without-the-helm-cli) on an external gateway that the pinned chart installs with its own PKI, an existing OIDC issuer's tokens, and a NodePort Service at the node's address; NemoClaw reaches it only through the endpoint, the chart's CA, and the token, the agent answers the stub's reply, and destroy keeps nothing. |
 | `openshift-oidc` | By hand on OpenShift | The same two agents with the `openshift` target [on OpenShift](#openshift-gateway), whose `restricted-v2` constraint assigns the gateway its UID and `fsGroup`, behind the chart's pass-through Route; each answers with the stub's reply through the Route's host. |
 
 Every scenario checks the same successful path:
@@ -142,7 +154,7 @@ Every scenario checks the same successful path:
 Failure, recovery, drift, export, and reapply behavior belong to the [HCL integration tests](integration-tests.md), which run against fixtures.
 The hosted cases make real hosted inference requests, which may incur charges.
 
-The workflows destroy each deployment in a separate step after success, failure, or cancellation and upload outcome reports with the destroy receipt.
+The workflows destroy each deployment in a separate step after success, failure, or cancellation only when `reports/processes.json` confirms shutdown with `stopped == true`. They upload outcome reports with the destroy receipt.
 Requests, replies, command output, and credentials stay in the run's private `work` directory.
 CI / Bundle runs the selected hosted cases from Linux AMD64's test archive, bundle, and live images, except on a fork's pull request, and adds the GPU cases through Live / HCL, from the same artifacts, on `v1` pushes and manual runs; each case's document decides [where it runs](testing.md#live-suites), and the plan [selects the cases](testing.md#live-suites) a pull request affects. To run either set alone against a candidate, such as an OpenShell, Fabric, or agent image upgrade, run CI / Bundle by hand with `suite=hcl`, as [below](#dgx-station-and-spark-on-colossus), which builds the Linux bundle, test executables, and images and runs only the HCL cases, or run a case by hand as below.
 
@@ -161,9 +173,9 @@ Afterward, run `nemoclaw destroy --state-dir /absolute/path/to/new-run/deploymen
 
 ### DGX Station and Spark on Colossus
 
-CI / Bundle also runs on `copy-pr-bot`'s pushes to `pull-request/<number>`, as its `hardware` suite. Like main, it uses the bot's trusted-author admission rather than a maintainer/admin-only actor gate. Its plan verifies that the PR is open, non-draft, targets `v1`, and still has the copied head SHA, then uses `changes cases --base` to select affected GPU and Station cases. It builds only the Linux platforms those cases need, Linux AMD64 for the GPU cases and Linux ARM64 for Station, without their unit, contract, integration, and live suites, and calls Live / HCL with their artifacts. The Station and Spark cases are the rows of [`examples/scenarios.md`](../../examples/scenarios.md) that are on and whose platform is `STATION` or `SPARK`: the registry names each by its deployment ID in lowercase, such as `station-hermes`, deploys the row's example, and runs it on its platform's runner. A row's example selects only its case; the page and the scenario that the rows share select all of them, and shared changes select them through the existing dependency rules. Spark remains manual-only and is excluded from this automatic selection. A PR based on v1 before this suite was introduced must pick up the workflow change before its copied branch can trigger it.
+CI / Bundle also runs on `copy-pr-bot`'s pushes to `pull-request/<number>`, as its `hardware` suite. Like main, it uses the bot's trusted-author admission rather than a maintainer/admin-only actor gate. Its plan verifies that the PR is open, non-draft, targets `v1`, and still has the copied head SHA, then uses `changes cases --base` to select affected GPU, Station, and qualified Spark cases. It builds only the Linux platforms those cases need, Linux AMD64 for the GPU cases and Linux ARM64 for Station and Spark, without their unit, contract, integration, and live suites, and calls Live / HCL with their artifacts. The Station and Spark cases are the rows of [`examples/scenarios.md`](../../examples/scenarios.md) that are on and whose platform is `STATION` or `SPARK`: the registry names each by its deployment ID in lowercase, such as `station-hermes`, deploys the row's example, and runs it on its platform's runner. A row's example selects only its case; the page and the scenario that the rows share select all of them, and shared changes select them through the existing dependency rules. Paused rows stay excluded, and selected Station and Spark jobs share one ARM64 build. A PR based on v1 before this suite was introduced must pick up the workflow change before its copied branch can trigger it.
 
-These runs report no `Test /` checks and are not merge requirements. Running jobs are not automatically cancelled. Hardware jobs recheck PR eligibility after queueing and before deployment. GitLab/Colorunner continues to own leases and replacement; CI does not provision hosts.
+These runs report no `Test /` checks and are not merge requirements. When `copy-pr-bot` pushes a newer head to a `pull-request/<number>` branch, CI / Bundle cancels that branch's earlier run, including a hardware job that waits for a runner or runs on one. A draft conversion, a close, or a merge starts no run, so hardware jobs also recheck PR eligibility after queueing and before deployment. Runs for other pull requests, `v1` pushes, and manual runs are not cancelled. GitLab/Colorunner continues to own leases and replacement; CI does not provision hosts.
 
 The hardware suite refreshes one PR selection comment for the analyzed commit, including when no hardware case is selected. It explains automatic, non-gating execution and groups case IDs under fixed selection reasons. For a case that a row of [`examples/scenarios.md`](../../examples/scenarios.md) registers, it also shows the row's Scenario text and links the row's example at the analyzed commit; it shows that text only when it is short plain text and the example a path under `examples/`, and otherwise the case keeps its bare ID, since the page is part of the pull request. Execution links, outcomes, timing, artifacts, runner identities and raw diagnostics stay out of that comment; Actions evidence retains its existing visibility. Comment-write permission belongs to a separate job that neither checks out candidate code nor runs its executables.
 
@@ -183,26 +195,40 @@ selecting Hermes does not run the OpenClaw case. Both run the pinned Nemotron
 qualification boundary; tools, vision, quality evaluation, and other models are
 separate work.
 
-Spark uses the same workflow and persistent-runner path, with the fixed `colossus-gb10` label. Like Station, dispatch on `v1` or the current PR's bot-admitted `pull-request/<number>` branch; dispatch from any other branch is rejected. For a PR candidate:
+Spark uses the same workflow and persistent-runner path, with the fixed `colossus-gb10` label. For a manual run, dispatch on `v1` or the current PR's bot-admitted `pull-request/<number>` branch; dispatch from any other branch is rejected. For a PR candidate:
 
 ```bash
 gh workflow run rust.yml --repo NVIDIA/NemoClaw --ref "pull-request/<number>" \
   -f suite=hcl -f hcl-target=dgx-spark -f hcl-hosted=false -f hcl-jobs=spark-openclaw
 ```
 
+For Spark Hermes alone, use `-f hcl-jobs=spark-hermes`. For both harnesses,
+use `-f hcl-jobs=spark-openclaw,spark-hermes`. Both cases use the catalog's
+Spark examples and the shared inference and cleanup scenario; dispatch remains manual.
+
 For a reviewer-requested extra case, dispatch CI / Bundle with `suite=hcl` on the PR's current admitted `pull-request/<number>` branch with that case ID in `hcl-jobs`. This starts an additional selection and leaves automatic selections intact. To preview an additive selection locally, use `changes cases --base origin/v1 --add CASE`; reviewed additions do not require an Advisor service.
 
-Build, inference, and cleanup failures fail the run visibly. An offline runner leaves its hardware job queued. A queued PR revision that becomes draft, closes, or is superseded cannot deploy when it reaches a runner.
+Build, inference, and cleanup failures fail the run visibly. An offline runner leaves its hardware job queued. A queued PR revision that becomes draft, closes, or is superseded cannot deploy when it reaches a runner; copying the newer head also cancels the superseded revision's automatic run.
 
 Colorunner must prepare Ubuntu 24.04 ARM64, the intended GPU (GB300 for Station or GB10 for Spark), Docker/Buildx, NVIDIA Container Toolkit, container GPU access, and the containerd image store. CI does not provision the host or manage its lease.
-Before Spark dispatch, complete the capacity checks in [#13934](https://github.com/NVIDIA/NemoClaw/issues/13934): record the SSA owner, admitted lease window, limits and recovery procedure; verify host identity and GPU access; and qualify the persistent runner with a manual smoke on its unique label. Keep the exact smoke commit, runner ID and run URL. Smoke runs `true` and proves job delivery only; capacity, inference and cleanup need their own evidence.
+Before Spark dispatch, complete the capacity checks in [#13934](https://github.com/NVIDIA/NemoClaw/issues/13934): record the SSA owner, admitted lease window, limits and recovery procedure; verify host identity and GPU access; and qualify the persistent runner with a manual smoke on its unique label. Keep the exact smoke commit, runner ID and run URL. The smoke confirms job delivery; capacity, inference, and cleanup need their own evidence.
+
+On controller-managed GB300 (`gb300-`), DGX Spark (`gb10-`), and RTX Spark
+(`rtx-spark-`) runners, the connectivity workflow also checks Linux ARM64
+identity and invokes the C compiler, make, jq, Python, Docker, and Buildx from
+the Actions job environment. GB300 and DGX Spark require native Linux; RTX Spark
+requires a WSL2 kernel. The shared checks apply to unique-label and shared-label
+dispatches, install nothing, and fail the job when identity or a required host
+tool is unavailable. Rust/Cargo and protoc belong to the repository's existing
+CI setup and are not required before that setup runs. GPU execution requires
+separate evidence.
 
 The shared HCL workflow downloads CI / Bundle's Linux ARM64 bundle, test executable, and images on the selected host, or pulls a v1 commit's pushed images when no image input changed since, and binds its existing GTC example to them, a fresh UID, state, and nonoverlapping subnet:
 
 | Target | Runner label | Example and model |
 |---|---|---|
 | Station | `colossus-gb300` | `openclaw-dgx-station.yaml` or `hermes-dgx-station.yaml`, which select Nemotron 3.5 Super VL |
-| Spark | `colossus-gb10` | `openclaw-dgx-spark.yaml`, retaining its pinned Nemotron 3 Super NVFP4 model and Spark memory settings |
+| Spark | `colossus-gb10` | `openclaw-dgx-spark.yaml` or `hermes-dgx-spark.yaml`, retaining their pinned Nemotron 3 Super NVFP4 model and Spark memory settings |
 
 Each case runs the QA plan's 005-DEPLOY as `005-DEPLOY-E2E`: a plan that adds no Docker object, apply, `READY` and then `391` from the agent, and destroy; independent Docker observations verify owned runtime cleanup. The uploaded reports include `results.json`, the QA team's run record for each deployment: test ID, run ID such as `STATION-HERMES-005-E2E`, commit, result, and run link. Record the E2E commit, job URL, actual runner identity, and uploaded identity, inference and cleanup outcomes. A successful run establishes that case on that host; it does not establish renewal or replacement readiness. Leave #13934 open until its remaining capacity acceptance criteria have evidence.
 
@@ -212,6 +238,28 @@ that attempt's UID-labeled initializer containers, volumes, and networks.
 Both targets release any model-cache mount first; shared host model files remain.
 Failed teardown leaves resources for recovery. Later attempts use fresh UIDs and
 volumes; do not reapply an old attempt's state after cleanup.
+
+The HCL job keeps its 60-minute limit. Its first step starts a 45-minute
+execution window that includes artifact downloads and image preparation. A
+supervisor refuses to start the scenario after that window expires; otherwise,
+it interrupts the scenario's process group at the deadline and allows up to two
+minutes for commands to finish saving state. The dedicated Linux supervisor
+adopts and waits for orphaned workers, including those in separate process
+groups. It waits without sending another interrupt: the worker may already
+have received one through its original group or CLI parent, and a second can
+force OpenTofu to abandon its state save. Destroy runs only after the
+supervisor confirms shutdown in `reports/processes.json`. A forced stop or
+missing receipt leaves shutdown unconfirmed and preserves the run, except after
+a cancellation on Station or Spark. GitHub kills a cancelled step's shell within
+10 seconds, so the step ends the supervisor's whole session, and Destroy removes
+that attempt's UID-labeled containers and its gateway's sandbox containers,
+running ones included, in place of SDK destroy.
+
+Destroy, model-cache recovery, and retained-resource removal have limits of
+five, two, and one minute, respectively. Missing or invalid deployment state
+produces a failed `reports/cleanup.json` with `state: unavailable`; it cannot
+establish successful cleanup. These checks preserve the original scenario
+failure and never remove another run's deployment to make a host available.
 
 For persistent Nemotron vLLM cases, host provisioning can install the root-owned
 `/usr/local/libexec/colorunner-model-cache` helper. A successful cold run publishes
@@ -225,9 +273,9 @@ unchanged. The workflow does not configure host storage. Hosts without the
 helper keep the original acquisition path. The cache survives image replacement
 on an intact host, but does not provide cross-host persistence.
 
-RTX Spark is the separate ARM64 Windows/WSL target. Its existing Nemotron
+RTX Spark is the separate ARM64 Windows/WSL target. Its Qwen3.6
 [example](../../examples/platforms/docker/vllm/rtx-spark-wsl2/openclaw-windows-wsl2-rtx-spark.yaml)
-uses the same `super` service and cache protocol. Install the trusted helper
+uses the `qwen` service and keeps the original acquisition path rather than the `super`/Nemotron cache helper. When cache reuse is extended to RTX Spark, install the trusted helper
 inside its owned Linux guest with its Docker daemon. Automated rollout depends
 on authenticated Windows/WSL preparation and an RTX Spark E2E lane, neither of
 which this workflow enables. Track these prerequisites in
@@ -239,8 +287,10 @@ The case records cache availability and publication or release outcomes in
 `reports/model-cache.json`. Invalid entries fall back to acquisition before
 mounting; uncertain mount state fails the case. Cache-enabled attempts require a
 fresh reports directory so retries cannot overwrite pending recovery records.
-A separate always-run cleanup attempts mount recovery after SDK destroy and
-independent Docker cleanup have been attempted. Its
+A separate always-run cleanup attempts mount recovery only after SDK destroy
+and independent Docker cleanup succeed, or after a cancelled attempt's forced
+container removal. A failed, cancelled, or timed-out
+Destroy step preserves the mount for recovery. Its
 `reports/model-cache-cleanup.json` must confirm success. Recovery preserves live
 holders, container references, and mounts whose identity cannot be established.
 Retained mount claims remain recoverable even if their model is no longer
@@ -253,31 +303,76 @@ Qualify the coordinated controller and NemoClaw revisions on each owned target,
 including cancellation recovery, before unattended use; see
 [#13994](https://github.com/NVIDIA/NemoClaw/issues/13994).
 
-The [Spark case's scenario](../../crates/nemoclaw-e2e/tests/e2e/hcl/scenarios/lifecycle-model.tftest.hcl), including model download and load, must fit the existing 60-minute job budget with the downloads and cleanup; the model startup timeout does not extend that job budget. Do not reuse an existing deployment as evidence of a fresh run.
+The [Spark case's scenario](../../crates/nemoclaw-e2e/tests/e2e/hcl/scenarios/lifecycle-model.tftest.hcl), including model download and load, must fit the 45-minute execution window shared with artifact downloads and image preparation. The model startup timeout does not extend that window. Do not reuse an existing deployment as evidence of a fresh run.
 To recover a failed DGX run, set `run` to its retained directory and `case_id` to
-its selected case ID. Use the original executables:
+its selected case ID. Before any recovery attempt, confirm that the original
+runner job and supervisor have stopped. Always inspect the owned host's process
+tree and command working directories to establish that this run's scenario,
+CLI, OpenTofu, provider, and cleanup command processes have exited, including
+workers in other process groups and workers from earlier destroy, cache
+recovery, or retained-resource removal attempts.
+The scenario's `reports/processes.json` receipt covers only the scenario; even
+`stopped == true` cannot confirm a subsequent destroy attempt has stopped. A
+missing parent or an available deployment lock alone does not establish this.
+If ownership or process completion is uncertain, preserve the run and ask the
+host owner to recover it; do not start destroy or bypass locks. Once shutdown
+is established, if this run has an existing deployment record, use the original
+executables:
 
 ```bash
-"$run/bundle/bin/nemoclaw" destroy --output json --progress off --state-dir "$run/deployment"
-NEMOCLAW_HCL_CASE="$case_id" NEMOCLAW_HCL_RUN="$run" NEMOCLAW_HCL_DOCUMENT="$run/case.yaml" \
+"$run/bundle/bin/nemoclaw" destroy --output json --progress off --state-dir "$run/deployment" && \
+NEMOCLAW_HCL_PERSISTENT=true NEMOCLAW_HCL_CASE="$case_id" NEMOCLAW_HCL_RUN="$run" NEMOCLAW_HCL_DOCUMENT="$run/case.yaml" \
   "$run/e2e" hcl_live::docker_cleanup --exact --ignored --nocapture
 ```
 
+Without a deployment record, a missing directory alone does not prove that
+deployment never began. Automatic cleanup of a persistent run stops unless the
+supervisor confirms the scenario was never started. For a cache claim created
+before deployment, the host owner may use the cache-only recovery command below
+after establishing from the original failure output and complete command
+history that no deployment command has run, and completing the worker checks
+above. For example, cache preparation or `tofu init` may have failed before
+`tofu test` started. Skip SDK destroy and state-based Docker verification only
+for that verified history; the cache helper recovers this run's UID claims
+without a deployment record and still protects live references. If deployment
+activity cannot be ruled out, preserve the state, resources, and cache journals
+for the host owner to recover; do not treat missing state as a fresh run.
+
 For a retained run with the host cache installed, release its mount after SDK
-destroy and independent Docker cleanup succeed. Set `document` and `executable`
+destroy and independent Docker cleanup succeed, or through the verified
+pre-deployment recovery path above. Set `document` and `executable`
 to its original bound configuration and E2E executable. DGX retains them at
 `$run/case.yaml` and `$run/e2e`. RTX Spark recovery must run inside the same owned
 WSL guest once that lane is available:
 
 ```bash
-NEMOCLAW_HCL_CASE="$case_id" NEMOCLAW_HCL_RUN="$run" NEMOCLAW_HCL_DOCUMENT="$document" \
+NEMOCLAW_HCL_PERSISTENT=true NEMOCLAW_HCL_CASE="$case_id" NEMOCLAW_HCL_RUN="$run" NEMOCLAW_HCL_DOCUMENT="$document" \
   "$executable" hcl_live::model_cache_cleanup --exact --ignored --nocapture
 ```
+
+For attempts that created run-owned Docker resources, finish recovery by
+verifying the UID-scoped purge. `reports/retained-cleanup.json` reports
+`succeeded: true` only after the purge command completes. A missing, invalid, or
+false receipt requires verification and recovery even when destroy and cache
+recovery succeeded; the one-minute cutoff can leave a partial purge. Repeat the
+worker checks above before retrying. With the original document and executable,
+remove the remaining resources through the same UID-scoped cleanup and record
+its outcome:
+
+```bash
+printf '%s\n' '{"succeeded":false}' > "$run/reports/retained-cleanup.json" && \
+NEMOCLAW_HCL_PERSISTENT=true NEMOCLAW_HCL_CASE="$case_id" NEMOCLAW_HCL_RUN="$run" NEMOCLAW_HCL_DOCUMENT="$document" \
+  "$executable" hcl_live::retained_cleanup --exact --ignored --nocapture && \
+  printf '%s\n' '{"succeeded":true}' > "$run/reports/retained-cleanup.json"
+```
+
+Docker refuses removal of running containers or volumes still in use. A failed
+purge preserves its incomplete result for the host owner to investigate.
 
 ## Spark and Fabric
 
 The `docker-openclaw-vllm-shared` [HCL E2E scenario](#hcl-e2e-scenarios) covers several sandboxes served by one local model on the `Live / HCL` NVIDIA GPU runner.
-Spark's manual Colossus case is described [above](#dgx-station-and-spark-on-colossus); host and runner qualification remain tracked in [#13934](https://github.com/NVIDIA/NemoClaw/issues/13934).
+Spark's Colossus case is described [above](#dgx-station-and-spark-on-colossus); host and runner qualification remain tracked in [#13934](https://github.com/NVIDIA/NemoClaw/issues/13934).
 
 The SDK's `runtime_compile::an_image_pin_or_gateway_port_change_reaches_only_replaceable_processes` test owns what changing only a model's image pin reaches: its container and image, not its storage.
 Storage retention and watchdog recovery have separate tests under [runtime boundaries](integration-tests.md#runtime-boundaries) and [generic models](#generic-models).
@@ -297,7 +392,6 @@ A separate cleanup job runs after success, failure, or cancellation and requires
 The check list shows bundle build, image build, preparation, image loading, lifecycle, and deletion times separately; VM deletion remains part of successful qualification.
 The workflow requires repository secrets named `BREV_API_KEY` and `NVIDIA_API_KEY`.
 Run it on `v1` with `gh workflow run rust.yml --ref v1 -f suite=brev`, or by pushing the candidate to an intentionally named `run-brev-v1-e2e/*` branch in `NVIDIA/NemoClaw`; a dispatch from any other branch skips every job.
-GitHub's documentation requires a dispatched workflow on the default branch, but GitHub has accepted dispatches of this one on `v1`.
 
 The reviewed Brev startup script installs the required host packages, enables Docker, and waits on a readiness sentinel before candidate transfer.
 The VM must be AMD64, expose a working Docker daemon with Buildx and a Landlock kernel ABI, and have at least 80 GiB free during the initial fresh-host check.
@@ -314,8 +408,8 @@ Qualification transfers the inference credential through a private temporary fil
 
 ## Generic Models
 
-The `docker-openclaw-vllm` [HCL E2E scenario](#hcl-e2e-scenarios) deploys a vLLM model service on the `Live / HCL` NVIDIA GPU runner.
-The agent must reply from the local model, and destroy must retain only gateway storage and the model cache volume.
+The `docker-openclaw-vllm-shared` [HCL E2E scenario](#hcl-e2e-scenarios) deploys a vLLM model service with bearer authentication on the `Live / HCL` NVIDIA GPU runner, and two OpenClaw agents that share it.
+Each agent must reply from the local model, and destroy must retain only gateway storage, the model cache volume, and the service's credential storage.
 The vLLM runtime's supervisor, memory guard, and storage reuse have their own tests; see [Run integration tests](integration-tests.md).
 
 Retained gateway storage includes its network, so a different deployment on the same host needs a different subnet.
@@ -408,17 +502,17 @@ The same module opens Hermes's terminal UI with the command apply reports for it
 It waits for the status line's `ready`, which Hermes shows once the agent has started, types a prompt that holds the stub's `tui` marker, and expects the stub's reply naming `notes` and `tui`, which shows that the reply answers this prompt; the command must exit 0 after Ctrl-D.
 Fabric's CI covers the attach helper's refusals, its file modes, and turns over the backend's JSON-RPC (`tests/adapters/test_hermes_terminal.py` and `tests/adapters/test_hermes_interfaces.py` at the pinned revision); [NVIDIA/NeMo-Fabric#656](https://github.com/NVIDIA/NeMo-Fabric/issues/656) tracks the terminal interface's stability criteria.
 The report holds those results and the exit status; the screen output and the token stay in `work`.
-Then the `tests/e2e/hcl/command` module runs three commands in each of the `claw` and `hermes` sandboxes: one writes a marker file in `/sandbox/workspace`, the workspace that the SDK's Fabric configuration sets, and reads it back as the agent image's user, UID 10001; one lists the environment, which must include the variable that the sandbox reads the model registration's key from, `NEMOCLAW_INFERENCE_MODEL_..._KEY`, but not the run's model key; and one creates a file in each of the sandbox's skill volumes, which every volume must accept except OpenClaw's read-only review skill, which must refuse it with `EROFS`.
-Two more commands in OpenClaw's sandbox check its network policy with `python3`, which the images have instead of curl.
+Then the `tests/e2e/hcl/command` module runs three commands in each of the `claw` and `hermes` sandboxes: one writes a marker file in `/sandbox/workspace`, the workspace that the SDK's Fabric configuration sets, and reads it back as the agent image's user, UID 10001; one lists the environment, which must include the variable that the sandbox reads the model registration's key from, `NEMOCLAW_INFERENCE_MODEL_..._KEY`, but not the run's model key; and one creates a file in each of the sandbox's writable skill volumes, which each must accept.
+One more command in OpenClaw's sandbox checks its network policy with `python3`, which the images have instead of curl.
 Each sandbox's managed inference grant already gives the image's executables, `python3` among them, the model's `/v1/**` paths, so only OpenClaw's document also grants `python3` the stub's `/health`.
 A request there must get the stub's 401, which shows that it reached the stub; without the grant, OpenShell's proxy answers 403.
-A connection to the managed gateway, at the gateway network's second address and its endpoint's port, must fail with `EACCES`, OpenShell's refusal: no grant names that host, and the sandbox's OpenShell proxy, which runs on the host network, can reach it.
-The stub's reply does not establish inference; `docker-openclaw-nvidia` covers hosted inference.
+The stub's reply does not establish inference; `docker-openclaw-v0-parity` covers hosted inference.
 
-Rejected interfaces, refused tokens, and a killed interface process are not checked live; these tests cover them:
+Rejected interfaces, refused tokens, a killed interface process, refused connections, and refused writes are not checked live; these tests cover them:
 
 - The SDK's `crates/nemoclaw-sdk/tests/fabric_compatibility.rs`, such as `planning_rejects_interfaces_and_fields_the_adapter_does_not_declare` and `a_rejected_interface_value_is_not_echoed`, covers interfaces and settings an adapter doesn't declare or its schema refuses.
 - NeMo Fabric's `tests/adapters/test_hermes_interfaces.py`, at the pinned revision: `test_hermes_serves_api_and_dashboard_with_the_configured_model` checks that Hermes's API server refuses a request without its token with 401, `test_terminal_backend_authentication_and_cleanup` that the terminal backend refuses a wrong token, and `test_sdk_invocation_preserves_native_runtime_health` that the runtime stays healthy after Hermes's API server process is killed.
+- The SDK's `multiple_providers::a_sandbox_attaches_the_union_of_selected_providers_with_bound_credentials` checks that a sandbox's policy holds one rule for each inference provider its agent uses and no other, and `compile::sandboxes_pass_driver_configuration_through` that a sandbox's driver configuration, with a read-only mount, reaches OpenShell unchanged. OpenShell refuses a connection that no rule allows, and Docker refuses a write to a read-only mount.
 
 Hermes and OpenClaw own their token checks, such as `/api/pty`'s 4401, so NemoClaw doesn't test them again.
 OpenClaw's Control UI chat is not checked live either: NemoClaw has no client for OpenClaw's Gateway protocol, and [NVIDIA/NeMo-Fabric#655](https://github.com/NVIDIA/NeMo-Fabric/issues/655) runs OpenClaw's native interface tests, Control UI chat among them, in Fabric's CI.
@@ -432,7 +526,7 @@ The stub also names a marker in the changed instructions, so each changed agent'
 In each new sandbox, the workspace and artifacts markers and the skills' hashes must be as before, and for Hermes, its kept native home, `/sandbox/artifacts/.fabric/state/nvidia.fabric.hermes/hermes`, must still hold the request that its first runtime answered and the prompt typed in its terminal UI, which shows that the terminal UI's turn ran on the runtime's Hermes home.
 `openshell sandbox list --ids` must list each new sandbox and not the old one, whose runtime ran in it.
 `tofu test` removes the caller's volumes after the case; `docker-dummy` checks that destroy keeps a caller's volume.
-Conversation continuity after a replacement is out of scope ([#14495](https://github.com/NVIDIA/NemoClaw/issues/14495)), and Fabric's [Hermes E2E test](https://github.com/NVIDIA/NeMo-Fabric/blob/76bde16c40747062001bd6ea5f5d13cadab3d706/tests/e2e/test_hermes_e2e.py#L450), not this case, checks that the next runtime loads a skill Hermes created with its own tools ([#14289](https://github.com/NVIDIA/NemoClaw/issues/14289)).
+Conversation continuity after a replacement is out of scope ([#14495](https://github.com/NVIDIA/NemoClaw/issues/14495)), and Fabric's [Hermes E2E test](https://github.com/NVIDIA/NeMo-Fabric/blob/1b200fa125a43168538a234be079c8510d75ccfb/tests/e2e/test_hermes_e2e.py#L450), not this case, checks that the next runtime loads a skill Hermes created with its own tools ([#14289](https://github.com/NVIDIA/NemoClaw/issues/14289)).
 The SDK, contract, and integration suites own the rest: which changes replace a sandbox, plan and apply agreement, the order in which the old runtime stops and the new one starts, and an unchanged apply after a replacement ([#14290](https://github.com/NVIDIA/NemoClaw/issues/14290)).
 
 ## Docker Gateway Isolation
