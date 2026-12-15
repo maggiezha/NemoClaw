@@ -61,11 +61,16 @@ hpa_common_live_runtime_line() {
 hpa_common_load_local_env() {
   local chart_dir="${1:-${CHART_DIR:-}}"
   local env_file
+  local saved_exports
   [[ -n "${chart_dir}" ]] || return 0
   env_file="${chart_dir}/local.env"
   [[ -f "${env_file}" ]] || return 0
+  # Caller and command-line exports win over local.env (for example MAX_REPLICAS=4).
+  # declare -gx is required: plain declare inside this function would stay local.
+  saved_exports="$(export -p | sed 's/^declare -x /declare -gx /')"
   # shellcheck disable=SC1090
   source "${env_file}"
+  eval "${saved_exports}"
 }
 
 # Optional ServiceMonitor release= label. Recipe Prometheus scrapes every monitor;
@@ -1699,6 +1704,18 @@ hpa_common_append_inference_runtime_helm_sets() {
     if [[ -n "${VLLM_HF_TOKEN_SECRET:-}" ]]; then
       __helm_args+=(--set-string "vllm.huggingFaceToken.existingSecret=${VLLM_HF_TOKEN_SECRET}")
     fi
+    if [[ -n "${GPU_PER_POD:-}" ]]; then
+      __helm_args+=(--set "gpuScaling.perPodGpu=${GPU_PER_POD}")
+    fi
+    if [[ -n "${VLLM_TENSOR_PARALLEL_SIZE:-}" ]]; then
+      __helm_args+=(--set "vllm.tensorParallelSize=${VLLM_TENSOR_PARALLEL_SIZE}")
+      if [[ -z "${GPU_PER_POD:-}" ]]; then
+        __helm_args+=(--set "gpuScaling.perPodGpu=${VLLM_TENSOR_PARALLEL_SIZE}")
+      fi
+    fi
+    if [[ -n "${VLLM_SHM_SIZE:-}" ]]; then
+      __helm_args+=(--set "vllm.shmSize=${VLLM_SHM_SIZE}")
+    fi
   fi
 }
 
@@ -1736,13 +1753,30 @@ hpa_common_gpu_helm_upgrade() {
     --set "ingress.auth.password=${auth_password}"
     --set-string "ingress.auth.htpasswd=${auth_htpasswd}"
   )
+  local per_pod="${GPU_PER_POD:-1}"
+  if [[ "${inference_runtime}" == "vllm" && -n "${VLLM_TENSOR_PARALLEL_SIZE:-}" && -z "${GPU_PER_POD:-}" ]]; then
+    per_pod="${VLLM_TENSOR_PARALLEL_SIZE}"
+  fi
+  if [[ ! "${per_pod}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "GPU_PER_POD must be a positive integer (got '${per_pod}')" >&2
+    return 1
+  fi
+  local max_gpus="${MAX_GPUS:-}"
+  if [[ -z "${max_gpus}" ]]; then
+    if ((10#${per_pod} > 1)); then
+      max_gpus=$((10#${max} * 10#${per_pod}))
+    else
+      max_gpus="${max}"
+    fi
+  fi
+
   case "${ENABLE_AUTOSCALING:-1}" in
     1)
       helm_args+=(
         --set autoscaling.enabled=true
         --set autoscaling.minReplicas="${min}"
         --set autoscaling.maxReplicas="${max}"
-        --set autoscaling.maxGpus="${max}"
+        --set autoscaling.maxGpus="${max_gpus}"
         --set "autoscaling.metric=${HPA_METRIC:-gpu_utilization}"
         --set "autoscaling.targetGPUUtilizationPercentage=${gpu_target}"
         --set "autoscaling.targetLatencyMilliseconds=${HPA_TARGET_LATENCY_MS:-5000}"
@@ -2252,4 +2286,186 @@ hpa_common_gpu_hpa_metric_name() {
       return 1
       ;;
   esac
+}
+
+hpa_common_positive_int() {
+  [[ "${1:-}" =~ ^[1-9][0-9]*$ ]]
+}
+
+# Memory in GB for a named GPU. B200 192, H200 141, H100/A100 80, L40S 48.
+hpa_common_gpu_memory_gb_for_type() {
+  case "${1,,}" in
+    b200) printf '192' ;;
+    h200) printf '141' ;;
+    h100 | a100) printf '80' ;;
+    l40s) printf '48' ;;
+    *)
+      echo "unknown GPU type '${1:-}' (use b200, h200, h100, a100, or l40s)" >&2
+      return 1
+      ;;
+  esac
+}
+
+hpa_common_ceil_div() {
+  local num="${1:?}"
+  local den="${2:?}"
+  echo $(( (10#${num} + 10#${den} - 1) / 10#${den} ))
+}
+
+# Prints: id|weight_gb|documented_tp|inflight|overlay|expert_parallel
+hpa_common_layout_model_preset() {
+  local key="${1,,}"
+  key="${key#nvidia/}"
+  case "${key}" in
+    super | nvidia-nemotron-3-super-120b-a12b-bf16)
+      printf '%s\n' "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16|247|2|4|values-vllm-nemotron-3-super-bf16.yaml|no"
+      ;;
+    ultra | nvidia-nemotron-3-ultra-550b-a55b-nvfp4)
+      printf '%s\n' "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4|275|4|8|values-vllm-nemotron-3-ultra-nvfp4.yaml|yes"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Convert model size, GPU memory, and node GPU count into TP and maxReplicas.
+# Inputs (env): NODE_GPUS (required), MODEL_SIZE_GB, GPU_MEMORY_GB, GPU_TYPE,
+# LAYOUT_MODEL (super|ultra|HF id), GPUS_PER_REPLICA, CHART_DIR.
+# Minimum GPUs per model = ceiling(checkpoint size ÷ GPU memory).
+# Maximum replicas = floor(available GPUs ÷ GPUs per pod).
+# Named Super/Ultra keep NVIDIA's published GPU count when it is larger than
+# that ceiling (Ultra NVFP4 is 4 B200s, not 2).
+hpa_common_scale_across_gpus() {
+  local node_gpus="${NODE_GPUS:-}"
+  local model_size="${MODEL_SIZE_GB:-}"
+  local gpu_mem="${GPU_MEMORY_GB:-}"
+  local gpu_type="${GPU_TYPE:-}"
+  local named="${LAYOUT_MODEL:-}"
+  local known_tp="${GPUS_PER_REPLICA:-}"
+  local chart_dir="${CHART_DIR:-}"
+  local preset="" model_id="" overlay="" inflight="" expert="no"
+  local documented_tp="" min_gpus="" size_tp="" tp="" max_replicas=""
+  local leftover=0 fits="no"
+
+  if [[ -n "${gpu_type}" && -z "${gpu_mem}" ]]; then
+    gpu_mem="$(hpa_common_gpu_memory_gb_for_type "${gpu_type}")" || return 1
+  fi
+  if [[ -n "${gpu_mem}" ]] && ! hpa_common_positive_int "${gpu_mem}"; then
+    echo "GPU memory in GB must be a positive integer (got '${gpu_mem}')" >&2
+    return 1
+  fi
+  if [[ -n "${named}" ]]; then
+    preset="$(hpa_common_layout_model_preset "${named}")" || {
+      echo "unknown model '${named}' (use super, ultra, or --model-size-gb with --gpu-memory-gb)" >&2
+      return 1
+    }
+    IFS='|' read -r model_id model_size documented_tp inflight overlay expert <<<"${preset}"
+    # Preset weight size fills MODEL_SIZE_GB when the caller omitted it.
+    if [[ -n "${MODEL_SIZE_GB:-}" ]]; then
+      model_size="${MODEL_SIZE_GB}"
+    fi
+  fi
+  if [[ -n "${model_size}" ]] && ! hpa_common_positive_int "${model_size}"; then
+    echo "model size in GB must be a positive integer (got '${model_size}')" >&2
+    return 1
+  fi
+  if ! hpa_common_positive_int "${node_gpus}"; then
+    echo "set --node-gpus to the GPU count on this node" >&2
+    return 1
+  fi
+
+  if [[ -n "${known_tp}" ]]; then
+    if ! hpa_common_positive_int "${known_tp}"; then
+      echo "GPUs per replica must be a positive integer (got '${known_tp}')" >&2
+      return 1
+    fi
+    tp="${known_tp}"
+  else
+    if [[ -n "${model_size}" && -n "${gpu_mem}" ]]; then
+      min_gpus="$(hpa_common_ceil_div "${model_size}" "${gpu_mem}")"
+      if ((10#${min_gpus} > 10#${node_gpus})); then
+        echo "model ${model_size}GB does not fit this node: needs at least ${min_gpus} GPUs of ${gpu_mem}GB, node has ${node_gpus}" >&2
+        return 1
+      fi
+      size_tp="${min_gpus}"
+    fi
+    if [[ -n "${documented_tp}" && -n "${size_tp}" ]]; then
+      if ((10#${documented_tp} > 10#${size_tp})); then
+        tp="${documented_tp}"
+      else
+        tp="${size_tp}"
+      fi
+    elif [[ -n "${documented_tp}" ]]; then
+      tp="${documented_tp}"
+    elif [[ -n "${size_tp}" ]]; then
+      tp="${size_tp}"
+    else
+      echo "need --model-size-gb and --gpu-memory-gb (or --gpu-type), a named --model, or --gpus-per-replica" >&2
+      return 1
+    fi
+  fi
+
+  if ((10#${tp} > 16)); then
+    echo "tensor parallel size ${tp} is above vLLM's maximum of 16" >&2
+    return 1
+  fi
+  if ((10#${tp} > 10#${node_gpus})); then
+    echo "model does not fit this node: tensor parallel size ${tp} needs ${tp} GPUs, node has ${node_gpus}" >&2
+    return 1
+  fi
+  max_replicas=$((10#${node_gpus} / 10#${tp}))
+  if ((10#${max_replicas} < 1)); then
+    echo "model does not fit this node: tensor parallel size ${tp} needs ${tp} GPUs, node has ${node_gpus}" >&2
+    return 1
+  fi
+  leftover=$((10#${node_gpus} - 10#${max_replicas} * 10#${tp}))
+  if ((10#${tp} == 1)); then
+    fits="yes"
+  fi
+
+  if [[ -n "${model_size}" && -n "${gpu_mem}" ]]; then
+    if [[ -z "${min_gpus}" ]]; then
+      min_gpus="$(hpa_common_ceil_div "${model_size}" "${gpu_mem}")"
+    fi
+    if [[ "${fits}" == "yes" ]]; then
+      echo "# fits on one GPU (checkpoint ${model_size}GB, GPU ${gpu_mem}GB)."
+    else
+      echo "# does not fit on one GPU (checkpoint ${model_size}GB, GPU ${gpu_mem}GB)."
+    fi
+    echo "# Minimum GPUs per model = ceiling(${model_size} ÷ ${gpu_mem}) = ${min_gpus}"
+    echo "# This is a lower-bound estimate for the weights; cache and runtime overhead need additional memory."
+  elif [[ "${fits}" == "yes" ]]; then
+    echo "# fits on one GPU. Tensor parallel size 1."
+  else
+    echo "# does not fit on one GPU. Tensor parallel size ${tp}."
+  fi
+  echo "# Maximum replicas = floor(${node_gpus} ÷ ${tp}) = ${max_replicas}"
+  echo "# HPA is not started. install-hpa.sh copies MAX_REPLICAS to spec.maxReplicas and GPU_PER_POD to the pod GPU request."
+  if [[ "${expert}" == "yes" ]]; then
+    echo "# Named Ultra NVFP4: NVIDIA's card uses --enable-expert-parallel on ${tp} GPUs per replica."
+  fi
+  if ((leftover > 0)); then
+    echo "# ${leftover} GPU(s) on the node stay unused at this tensor parallel size."
+  fi
+
+  echo "export GPU_PER_POD=${tp}"
+  echo "export VLLM_TENSOR_PARALLEL_SIZE=${tp}"
+  echo "export MAX_REPLICAS=${max_replicas}"
+  echo "export MAX_GPUS=${node_gpus}"
+  if [[ -n "${model_id}" ]]; then
+    echo "export INFERENCE_MODEL=${model_id}"
+    echo "export INFERENCE_RUNTIME=vllm"
+    echo "export ROLLOUT_TIMEOUT=14400"
+  fi
+  if [[ -n "${overlay}" ]]; then
+    if [[ -n "${chart_dir}" ]]; then
+      echo "export HPA_VALUES=${chart_dir}/${overlay}"
+    else
+      echo "export HPA_VALUES=${overlay}"
+    fi
+  fi
+  if [[ -n "${inflight}" ]]; then
+    echo "export INFLIGHT=${inflight}"
+  fi
 }

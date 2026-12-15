@@ -31,8 +31,8 @@ agent_common_resolve_state_dir() {
   return 1
 }
 
-# Laptop clients talk HTTP to dgx-ip (published host ports). See
-# ../README.md#6a-openclaw-with-ollama
+# Laptop clients talk HTTP to dgx-ip (published host ports). Refer to
+# ../README.md#6a-openclaw-with-ollama.
 agent_common_print_laptop_client_usage() {
   local script_name="${1:?client script}"
   local users="${E2E_USERS:-5}"
@@ -52,7 +52,7 @@ agent_common_print_laptop_client_usage() {
 
 # Same client.sh for both HPA metrics. Stop at 8. Latency ignores
 # INFLIGHT and MAX_TOKENS (INFLIGHT=1, 2048 until 6 GPUs, then short
-# prompts). GPU util uses INFLIGHT and MAX_TOKENS (default 2 and 2048)
+# prompts). GPU util uses INFLIGHT and MAX_TOKENS (default 4 and 2048)
 # until stop. The DGX path pins MAX_TOKENS. OpenClaw stays up after
 # stop; uninstall-e2e.sh removes it when the pairing is done.
 agent_common_hpa_metric() {
@@ -101,7 +101,8 @@ agent_common_resolve_max_tokens() {
         case "${agent}" in
           openclaw) raw=2048 ;;
           deepagents) raw=1024 ;;
-          *) raw=1024 ;;
+          hermes) raw=2048 ;;
+          *) raw=2048 ;;
         esac
       fi
       ;;
@@ -126,7 +127,7 @@ agent_common_export_client_tokens() {
 
 # OpenClaw and Hermes latency use INFLIGHT=1. GPU util uses INFLIGHT on
 # the command. OpenClaw GPU util is 4 when it is omitted; Hermes GPU util
-# is 2 when it is omitted; Deep Agents GPU util is 1 when it is omitted.
+# is 4 when it is omitted; Deep Agents GPU util is 1 when it is omitted.
 # Deep Agents latency is INFLIGHT=1 MAX_TOKENS=1024 in the code.
 agent_common_export_demo_workload() {
   local agent="${1:-openclaw}"
@@ -140,7 +141,7 @@ agent_common_export_demo_workload() {
       case "${agent}" in
         hermes) INFLIGHT="${E2E_HERMES_LATENCY_INFLIGHT:-1}" ;;
         deepagents) INFLIGHT="${E2E_DEEPAGENTS_LATENCY_INFLIGHT:-1}" ;;
-        *) INFLIGHT=1 ;;
+        *) INFLIGHT="${E2E_OPENCLAW_LATENCY_INFLIGHT:-1}" ;;
       esac
       ;;
     *)
@@ -148,12 +149,44 @@ agent_common_export_demo_workload() {
         case "${agent}" in
           openclaw) INFLIGHT=4 ;;
           deepagents) INFLIGHT=1 ;;
-          *) INFLIGHT=2 ;;
+          hermes) INFLIGHT=4 ;;
+          *) INFLIGHT=4 ;;
         esac
       fi
       ;;
   esac
   export INFLIGHT
+}
+
+# Hermes GPU util holds 60s at maxReplicas. Super 6b at 180s kept eight
+# GPUs busy after the chat table already had enough samples. OpenClaw
+# and latency omit the hold (0). Explicit MAX_REPLICAS_HOLD_SEC wins,
+# including 0.
+agent_common_resolve_max_replicas_hold_sec() {
+  local agent="${1:-openclaw}"
+  local metric
+  metric="$(agent_common_hpa_metric)"
+  if [[ "${MAX_REPLICAS_HOLD_SEC+set}" == "set" ]]; then
+    printf '%s\n' "${MAX_REPLICAS_HOLD_SEC}"
+    return 0
+  fi
+  case "${metric}" in
+    *latency*)
+      printf '%s\n' "0"
+      ;;
+    *)
+      case "${agent}" in
+        hermes) printf '%s\n' "60" ;;
+        *) printf '%s\n' "0" ;;
+      esac
+      ;;
+  esac
+}
+
+# 0 waits until fabric-agent-ctl returns. Super 120B at INFLIGHT=4 was
+# counted as "timed out after 300s" while the invoke was still running.
+agent_common_export_prompt_timeout() {
+  export E2E_PROMPT_TIMEOUT_SEC="${E2E_PROMPT_TIMEOUT_SEC:-0}"
 }
 
 # Concurrent chats per user on the one agent in that sandbox. INFLIGHT is
@@ -168,32 +201,30 @@ agent_common_export_client_inflight() {
   export E2E_INFLIGHT_START_PER_USER="${raw}"
   export E2E_INFLIGHT_PER_USER="${raw}"
   export E2E_GPUUTIL_INFLIGHT_MAX="${raw}"
-  if ((raw > 1)); then
-    export E2E_PROMPT_TIMEOUT_SEC="${E2E_PROMPT_TIMEOUT_SEC:-120}"
-  fi
 }
 
 agent_common_print_load_banner() {
   local duration="${1:?}"
   local _hold="${2:?}"
   local agent="${3:-openclaw}"
+  local hpa_max="${4:-8}"
   local runtime="${INFERENCE_RUNTIME:-$(agent_common_default_inference_runtime "${agent}")}"
   local pairing
   pairing="$(agent_common_pairing_label "${agent}" "${runtime}")"
   case "${HPA_METRIC:-}" in
     *latency*)
       if [[ "${agent}" == "openclaw" ]]; then
-        echo "${pairing} latency: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until 6 GPUs, then short prompts, stop at 8."
+        echo "${pairing} latency: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until 6 replicas, then short prompts, stop at ${hpa_max} replicas."
       else
-        echo "${pairing} latency: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until stop at 8."
+        echo "${pairing} latency: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until stop at ${hpa_max} replicas."
       fi
       ;;
     *)
-      echo "${pairing} GPU util: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until stop at 8."
+      echo "${pairing} GPU util: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until stop at ${hpa_max} replicas."
       ;;
   esac
-  echo "Send ceiling: ${duration}s (stops earlier when HPA reaches 8 GPUs)."
-  echo "Prints the chat table after HPA is back to 1 GPU."
+  echo "Send ceiling: ${duration}s (stops earlier when HPA reaches ${hpa_max} replicas)."
+  echo "Prints the chat table after HPA is back to 1 replica."
 }
 
 agent_common_fail_openshell_for_client() {
@@ -271,7 +302,7 @@ agent_common_start_hpa_timeline() {
 
 # Local-runtime ids this recipe's Helm chart can render (ollama | vllm | nim).
 # Which pairings are documented for each agent is official NemoClaw guidance —
-# see ../README.md#6-e2e-test-with-multiple-end-users-and-sandboxes and
+# refer to ../README.md#6-apply-one-pairing and
 # https://github.com/NVIDIA/NemoClaw/blob/main/docs/inference/choose-inference-provider.mdx.
 agent_common_validate_inference_runtime() {
   case "${1:-}" in

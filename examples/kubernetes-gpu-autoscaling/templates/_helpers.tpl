@@ -114,18 +114,25 @@ limits:
 {{- end }}
 
 {{- /*
-One replica = one GPU in GPU mode, so the HPA must never be allowed to scale past
-maxGpus even if maxReplicas is set higher — extra pods would just sit Pending with
-no GPU to schedule onto. Use the lower of the two positive limits in that mode.
+HPA scales pods. Each pod requests gpuScaling.perPodGpu GPUs, so the ceiling is
+min(maxReplicas, floor(maxGpus / perPodGpu)). Extra pods would stay Pending.
 */}}
 {{- define "nemoclaw-gpu.hpaMaxReplicas" -}}
 {{- $maxReplicas := int .Values.autoscaling.maxReplicas -}}
 {{- $maxGpus := int .Values.autoscaling.maxGpus -}}
+{{- $perPod := int (.Values.gpuScaling.perPodGpu | default 1) -}}
+{{- if lt $perPod 1 -}}
+{{- $perPod = 1 -}}
+{{- end -}}
+{{- $gpuCeiling := $maxGpus -}}
+{{- if and (gt $maxGpus 0) (gt $perPod 0) -}}
+{{- $gpuCeiling = div $maxGpus $perPod -}}
+{{- end -}}
 {{- if .Values.gpuScaling.oneReplicaPerGpu -}}
-{{- if and (gt $maxReplicas 0) (gt $maxGpus 0) -}}
-{{- min $maxReplicas $maxGpus -}}
-{{- else if gt $maxGpus 0 -}}
-{{- $maxGpus -}}
+{{- if and (gt $maxReplicas 0) (gt $gpuCeiling 0) -}}
+{{- min $maxReplicas $gpuCeiling -}}
+{{- else if gt $gpuCeiling 0 -}}
+{{- $gpuCeiling -}}
 {{- else if gt $maxReplicas 0 -}}
 {{- $maxReplicas -}}
 {{- else -}}

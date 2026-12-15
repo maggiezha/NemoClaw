@@ -1,0 +1,75 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+# yaml-language-server: $schema=../../../../schemas/nemoclaw-v1alpha1.schema.json
+# One Hermes sandbox per user on a managed Kubernetes gateway. Every agent
+# uses the GPU inference pods that the nemoclaw-community
+# kubernetes-gpu-autoscaling chart runs, with the vLLM runtime.
+# NemoClaw creates nothing for the chart. Install it first; see README.md.
+# This file uses the metrics-proxy ClusterIP Service /v1
+# (ENABLE_ENVOY_LB=0). With Envoy installed, use that release's Envoy
+# Service on port 80/v1 instead. Tensor parallel size lives on the chart
+# (`gpuScaling.perPodGpu` and `vllm.tensorParallelSize`), not in this YAML.
+# Replace the deployment UID, the context, and the image digests before applying.
+# Set GPU_VLLM_API_KEY to Secret nemoclaw-gpu-vllm-metrics-proxy-inference-api
+# where you run nemoclaw. Download the image's `<image>.metadata.json` from the
+# release, or write it with `cargo images export-metadata`, and set
+# NEMOCLAW_AGENT_IMAGE_METADATA to its absolute path; see
+# docs/build-deploy/kubernetes.md#preparing-agent-images.
+# Community 6b pairing (Hermes + vLLM) on NemoClaw Agent Configs.
+apiVersion: nemoclaw.nvidia.com/v1alpha1
+kind: NemoClawConfig
+metadata:
+  name: kubernetes-gpu-autoscaling-hermes-vllm
+  uid: 8c2d4e61-0a7b-4c95-b1f3-6e9d0a2c5b84
+spec:
+  gateway:
+    management: managed
+    target:
+      kubernetes:
+        kubeconfig: {env: NEMOCLAW_CLUSTER_KUBECONFIG}
+        context: replace-with-explicit-context
+        namespace: nemoclaw-v1-gpu-autoscaling
+        authentication:
+          profile: development
+  inferenceProviders:
+    gpu-vllm:
+      provider: openai
+      api: openai-completions
+      endpoint: http://nemoclaw-gpu-vllm-metrics-proxy.nemoclaw-gpu.svc.cluster.local:8081/v1
+      credential: {env: GPU_VLLM_API_KEY}
+  inferences:
+    chat:
+      routes:
+        - name: primary
+          providerRef: gpu-vllm
+          overrides:
+            # The model the chart serves; its inference.model value.
+            model: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+            maxTokens: 2048
+  sandboxes:
+    user-0000:
+      harness:
+        kind: nvidia.fabric.hermes
+        runtime:
+          timeout_seconds: 300
+      image:
+        metadata: {env: NEMOCLAW_AGENT_IMAGE_METADATA}
+        ref: registry.example.com/nemoclaw/hermes@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      network:
+        tier: isolated
+      agent:
+        name: assistant
+        inferenceRef: chat
+    user-0001:
+      harness:
+        kind: nvidia.fabric.hermes
+        runtime:
+          timeout_seconds: 300
+      image:
+        metadata: {env: NEMOCLAW_AGENT_IMAGE_METADATA}
+        ref: registry.example.com/nemoclaw/hermes@sha256:0000000000000000000000000000000000000000000000000000000000000000
+      network:
+        tier: isolated
+      agent:
+        name: assistant
+        inferenceRef: chat

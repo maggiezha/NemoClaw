@@ -146,13 +146,19 @@ else
   fi
 fi
 
+want_openshell=""
+if [[ -f "${V1_ROOT}/versions.json" ]] && command -v python3 >/dev/null 2>&1; then
+  want_openshell="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["openshell"])' "${V1_ROOT}/versions.json" 2>/dev/null || true)"
+fi
 if command -v openshell >/dev/null 2>&1; then
   os_ver="$(openshell --version 2>/dev/null | awk '{print $NF; exit}')"
   log "INFO  openshell ${os_ver}"
-  if [[ "${os_ver}" == "0.1.4" ]]; then
-    ok "OpenShell CLI is 0.1.4"
+  if [[ -n "${want_openshell}" && "${os_ver}" == "${want_openshell}" ]]; then
+    ok "OpenShell CLI matches versions.json (${want_openshell})"
+  elif [[ -n "${want_openshell}" ]]; then
+    block "this recipe needs OpenShell ${want_openshell} from versions.json. This CLI is ${os_ver:-unknown}."
   else
-    block "this recipe needs OpenShell 0.1.4. This CLI is ${os_ver:-unknown}."
+    ok "openshell CLI is on PATH (${os_ver:-unknown})"
   fi
 else
   block "openshell CLI is missing"
@@ -188,10 +194,10 @@ else
   ok "NEMOCLAW_AGENT_IMAGE_METADATA is set (path not printed)"
 fi
 
-if [[ -z "${GPU_INFERENCE_API_KEY:-}" ]]; then
-  note "GPU_INFERENCE_API_KEY is unset. Export it from the GPU chart Secret before apply. Do not echo it."
+if [[ -z "${GPU_OLLAMA_API_KEY:-}${GPU_VLLM_API_KEY:-}${GPU_NIM_API_KEY:-}" ]]; then
+  note "Export GPU_OLLAMA_API_KEY, GPU_VLLM_API_KEY, and/or GPU_NIM_API_KEY from the matching chart Secret before apply. Do not echo it, and do not bake it into the sandbox image."
 else
-  ok "GPU_INFERENCE_API_KEY is set (value not printed)"
+  ok "at least one GPU_*_API_KEY is set (value not printed)"
 fi
 
 log ""

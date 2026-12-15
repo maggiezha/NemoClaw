@@ -5,7 +5,7 @@
 
 # Agent selection
 
-The [README quick start](README.md#quick-start) applies OpenClaw, Hermes, and Deep Agents together. Each pairing file in this directory is the template for that harness: a managed OpenShell gateway, Fabric sandboxes, and the GPU chart Service `/v1`. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) combines them. Envoy is optional.
+The [README quick start](README.md#quick-start) can apply one pairing ([6a](README.md#6a-openclaw-with-ollama), [6b](README.md#6b-hermes-with-vllm), [6c](README.md#6c-deep-agents-with-nim)) or OpenClaw and Hermes together ([6d](README.md#6d-apply-the-mixed-sandboxes)). Each pairing file in this directory is the template for that harness: a managed OpenShell gateway (`spec.gateway.target.kubernetes`), Fabric sandboxes, and an attached GPU chart Service `/v1` (`/v1/models` and `/v1/chat/completions`). [`render-sandboxes.sh`](scripts/render-sandboxes.sh) expands one file. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) combines OpenClaw and Hermes. Envoy is optional.
 
 | | OpenClaw + Ollama | Hermes + vLLM | Deep Agents + NIM |
 | --- | --- | --- | --- |
@@ -13,8 +13,10 @@ The [README quick start](README.md#quick-start) applies OpenClaw, Hermes, and De
 | `harness.kind` | `nvidia.fabric.openclaw` | `nvidia.fabric.hermes` | `nvidia.fabric.langchain.deepagents` |
 | Chart `INFERENCE_RUNTIME` | `ollama` | `vllm` | `nim` |
 | GPU Deployment / HPA | `openclaw-ollama` | `hermes-vllm` | `deepagents-nim` |
-| Sandboxes in mixed apply | `user-0000`–`user-0002` | `user-0003`–`user-0005` | `user-0006`–`user-0008` |
+| Sandboxes in mixed apply (6d) | `user-0000`–`user-0001` | `user-0002`–`user-0007` | not in 6d |
+| Single-pairing namespace | `nemoclaw-v1-gpu-autoscaling-openclaw` | `nemoclaw-v1-gpu-autoscaling` | `nemoclaw-v1-gpu-autoscaling-dagent` |
+| Client | [`client-openclaw.sh`](scripts/client-openclaw.sh) | [`client-hermes.sh`](scripts/client-hermes.sh) | [`client-deepagents.sh`](scripts/client-deepagents.sh) |
 
-Agents run in namespace `nemoclaw-v1-agents`. [`install-runtimes.sh`](scripts/install-runtimes.sh) installs Helm releases `nemoclaw-gpu-ollama`, `nemoclaw-gpu-vllm`, and `nemoclaw-gpu-nim` in namespace `nemoclaw-gpu`, each with `maxReplicas` 8. Watch all three with [`get-hpa.sh -w`](scripts/get-hpa.sh). Load all three with [`client.sh`](scripts/client.sh).
+Step 6d agents run in namespace `nemoclaw-v1-gpu-autoscaling-mixed`. [`install-two-runtimes.sh`](scripts/install-two-runtimes.sh) installs Helm releases `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm` in namespaces of the same names, each with `maxReplicas` 8. Watch both with [`get-hpa.sh -w`](scripts/get-hpa.sh). Load one pairing with its client, or both with [`client.sh`](scripts/client.sh). Deep Agents stays a 6c-only pairing; [`install-runtimes.sh`](scripts/install-runtimes.sh) is the installer for 6a, 6b, and 6c in namespace `nemoclaw-gpu`.
 
 GPU utilization and LLM latency use the same client. Switch the chart metric with [`set-hpa-metric.sh`](scripts/set-hpa-metric.sh). Recorded Hermes and Deep Agents runs are in [`RESULTS-6b.md`](RESULTS-6b.md) and [`RESULTS-6c.md`](RESULTS-6c.md).

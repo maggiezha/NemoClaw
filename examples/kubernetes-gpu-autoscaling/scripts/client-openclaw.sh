@@ -17,7 +17,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export V1_AGENT_KIND=openclaw
 export NEMOCLAW_V1_STATE_DIR="${NEMOCLAW_V1_STATE_DIR:-${SCRIPT_DIR}/../.local/gpu-autoscaling-openclaw}"
 export V1_NAMESPACE="${V1_NAMESPACE:-nemoclaw-v1-gpu-autoscaling-openclaw}"
-# YAML harness timeoutSeconds is 300. OpenClaw + llama3.2:3b turns often
-# exceed the Hermes client's 180s default (user 0 ran 290s before disconnect).
+# YAML harness runtime.timeout_seconds is 300. client-hermes.sh defaults to
+# that same timeout. Keep this export so OpenClaw stays at 300 if the Hermes
+# default changes. User 0 ran 290s before disconnect on llama3.2:3b.
 export E2E_PROMPT_TIMEOUT_SEC="${E2E_PROMPT_TIMEOUT_SEC:-300}"
 exec "${SCRIPT_DIR}/client-hermes.sh" "$@"
