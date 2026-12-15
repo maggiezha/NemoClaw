@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -48,25 +49,48 @@ try:
     _MAX_TOKENS = int(os.environ.get("MAX_TOKENS") or "64")
 except ValueError:
     _MAX_TOKENS = 1024
-if _MAX_TOKENS <= 128:
-    PROMPTS = [
-        "In one sentence, what is Kubernetes HPA?",
-        "In one sentence, what is GPU utilization?",
-        "In one sentence, what is vLLM?",
-    ]
-else:
-    PROMPTS = [
-        "Explain Kubernetes HPA and GPU autoscaling in detail with examples.",
-        "Write a long summary of transformer inference on NVIDIA GPUs.",
-        "Describe how vLLM serves models and batches concurrent chat requests.",
-    ]
-# llama3.2:3b otherwise emits ask_user/msg tool JSON and the Fabric invoke
-# hits timeoutSeconds with {}. Prefix OpenClaw prompts so it does not call tools.
-if os.environ.get("V1_AGENT_KIND") == "openclaw":
-    PROMPTS = [
-        prompt if prompt.startswith("Do not use tools.") else f"Do not use tools. {prompt}"
-        for prompt in PROMPTS
-    ]
+
+
+def load_prompts(*, agent_kind: str | None = None, max_tokens: int | None = None) -> list[str]:
+    """Load-test prompts. Super 120B calls web_search/skill_manage unless told not to."""
+    kind = (
+        agent_kind
+        if agent_kind is not None
+        else (os.environ.get("V1_AGENT_KIND") or "hermes")
+    ).strip().lower()
+    tokens = _MAX_TOKENS if max_tokens is None else max_tokens
+    if tokens <= 128:
+        prompts = [
+            "In one sentence, what is Kubernetes HPA?",
+            "In one sentence, what is GPU utilization?",
+            "In one sentence, what is vLLM?",
+        ]
+    elif kind == "hermes":
+        # Super 120B at INFLIGHT=4 queued 40 unbounded answers; 17 hits
+        # timed out after 300s and completed chats fell from 54 to 42.
+        prompts = [
+            "In eight sentences, explain Kubernetes HPA and GPU autoscaling.",
+            "In eight sentences, summarize transformer inference on NVIDIA GPUs.",
+            "In eight sentences, describe how vLLM batches concurrent chat requests.",
+        ]
+    else:
+        prompts = [
+            "Explain Kubernetes HPA and GPU autoscaling in detail with examples.",
+            "Write a long summary of transformer inference on NVIDIA GPUs.",
+            "Describe how vLLM serves models and batches concurrent chat requests.",
+        ]
+    # llama3.2:3b emits ask_user/msg tool JSON. Super 120B calls web_search and
+    # skill_manage; isolated sandboxes fail those tools and Fabric reports
+    # hermes_reported_failure with no tokens (6b user-0008 turn 0).
+    if kind in ("openclaw", "hermes"):
+        prompts = [
+            prompt if prompt.startswith("Do not use tools.") else f"Do not use tools. {prompt}"
+            for prompt in prompts
+        ]
+    return prompts
+
+
+PROMPTS = load_prompts()
 
 
 def sandbox_name(prefix: str, user_id: int) -> str:
@@ -125,8 +149,49 @@ def read_hpa(namespace: str, name: str) -> tuple[int, int]:
     return current, desired
 
 
+def read_ready_replicas(namespace: str, name: str) -> int:
+    """Deployment Ready replicas. HPA current/desired can rise before a new pod is Ready."""
+    try:
+        raw = subprocess.check_output(
+            [
+                "kubectl",
+                "get",
+                "deploy",
+                name,
+                "-n",
+                namespace,
+                "-o",
+                "jsonpath={.status.readyReplicas}",
+            ],
+            text=True,
+            timeout=10,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+        return 0
+    token = raw.strip()
+    return int(token) if token.isdigit() else 0
+
+
+def prompt_timeout_sec(env: Mapping[str, str] | None = None) -> int:
+    """Seconds the load client waits on one fabric-agent-ctl invoke.
+
+    0 means wait until the invoke process exits. A 300s kubectl-exec
+    timeout classified Super 120B 6b INFLIGHT=4 turns as errors while
+    Fabric still ran.
+    """
+    source = os.environ if env is None else env
+    raw = source.get("E2E_PROMPT_TIMEOUT_SEC")
+    if raw is None or raw == "":
+        return 0
+    try:
+        value = int(raw)
+    except ValueError:
+        return 0
+    return value if value >= 0 else 0
+
+
 def hpa_stop_new_chats_at(target: int) -> int:
-    """Stop new chats when current or desired replicas reach the demo target."""
+    """Hold load until this many replicas are Ready, then stop after HOLD_SEC."""
     return max(1, int(target))
 
 
@@ -135,12 +200,26 @@ def hpa_replicas_reached_target(current: int, desired: int, target: int) -> bool
     return max(current, desired) >= target
 
 
-def hpa_should_stop_new_chats(current: int, desired: int, target: int) -> bool:
-    """True at 8 current or desired on an 8-GPU demo. 0/0 does not stop."""
-    n = max(current, desired)
-    if n < 1:
+def hpa_should_stop_new_chats(
+    current: int, desired: int, target: int, ready: int = 0
+) -> bool:
+    """True when Ready replicas reached the HPA target. 0/0 does not stop.
+
+    Current or desired can hit the target while a new pod is still starting.
+    Keep sending until Ready catches up so that replica can take traffic.
+    """
+    del current, desired
+    if ready < 1:
         return False
-    return n >= hpa_stop_new_chats_at(target)
+    return ready >= hpa_stop_new_chats_at(target)
+
+
+def hpa_hold_load_message(target: int) -> str:
+    n = hpa_stop_new_chats_at(target)
+    noun = "replica" if n == 1 else "replicas"
+    return (
+        f"[load] {n} {noun} Ready — keep sending; already-sent chats keep running"
+    )
 
 
 def should_stop_after_hold(
@@ -308,6 +387,27 @@ def _reply_text(output: dict) -> str:
     return ""
 
 
+def invoke_error_detail(reply: dict[str, object]) -> str:
+    """Human-readable Fabric/Hermes failure. Do not return only output_keys."""
+    result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
+    output = result.get("output") if isinstance(result.get("output"), dict) else {}
+    err = reply.get("error") if isinstance(reply.get("error"), dict) else {}
+    if not err:
+        err = result.get("error") if isinstance(result.get("error"), dict) else {}
+    parts = [
+        f"fabric status={reply.get('status')} result_status={result.get('status')} "
+        f"code={err.get('code')} stage={err.get('stage')}"
+    ]
+    message = err.get("message")
+    if isinstance(message, str) and message.strip():
+        parts.append(f"message={message.strip()[:240]}")
+    for key in ("adapter_stdout", "response"):
+        value = output.get(key)
+        if isinstance(value, str) and value.strip():
+            parts.append(f"{key}={value.strip()[:240]}")
+    return " ".join(parts)
+
+
 async def send_user_query(sandbox: str, prompt: str, timeout_sec: int) -> tuple[bool, str]:
     """One end-user turn: prompt goes to the sandbox Hermes agent through Fabric."""
     kubectl = shutil.which("kubectl")
@@ -325,10 +425,14 @@ async def send_user_query(sandbox: str, prompt: str, timeout_sec: int) -> tuple[
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    payload = json.dumps(prompt).encode()
     try:
-        stdout_b, stderr_b = await asyncio.wait_for(
-            proc.communicate(json.dumps(prompt).encode()), timeout=timeout_sec
-        )
+        if timeout_sec <= 0:
+            stdout_b, stderr_b = await proc.communicate(payload)
+        else:
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(payload), timeout=timeout_sec
+            )
     except asyncio.TimeoutError:
         await terminate_proc(proc)
         return False, f"timed out after {timeout_sec}s"
@@ -347,12 +451,7 @@ async def send_user_query(sandbox: str, prompt: str, timeout_sec: int) -> tuple[
     output = result.get("output") or {}
     result_status = result.get("status")
     if reply.get("status") != "succeeded" or result_status != "succeeded":
-        err = reply.get("error") or result.get("error") or {}
-        return False, (
-            f"fabric status={reply.get('status')} result_status={result_status} "
-            f"code={err.get('code')} stage={err.get('stage')} "
-            f"output_keys={sorted(output)}"
-        )
+        return False, invoke_error_detail(reply)
     text = _reply_text(output)
     if output.get("completed") is False or not text:
         return False, "empty or incomplete agent response"
@@ -489,9 +588,13 @@ async def run_test(args: argparse.Namespace) -> int:
         nonlocal max_replicas, reached_target
         at_max_since: float | None = None
         hold_announced = False
+        waiting_announced = False
         while not stop_load.is_set():
             current, desired = await asyncio.to_thread(read_hpa, args.hpa_namespace, args.hpa_name)
-            max_replicas = max(max_replicas, current, desired)
+            ready = await asyncio.to_thread(
+                read_ready_replicas, args.hpa_namespace, args.hpa_name
+            )
+            max_replicas = max(max_replicas, current, desired, ready)
             hpa_rows.append(
                 {
                     "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -499,21 +602,32 @@ async def run_test(args: argparse.Namespace) -> int:
                     "desired_replicas": desired,
                 }
             )
-            if hpa_replicas_reached_target(current, desired, args.target_pods):
+            if ready >= args.target_pods:
                 reached_target = True
-            at_stop = hpa_should_stop_new_chats(current, desired, args.target_pods)
+            if (
+                hpa_replicas_reached_target(current, desired, args.target_pods)
+                and ready < args.target_pods
+                and not waiting_announced
+            ):
+                waiting_announced = True
+                print(
+                    f"[load] HPA wants {args.target_pods} replicas; {ready} Ready — "
+                    "keep sending until the new replica is Ready",
+                    flush=True,
+                )
+            at_stop = hpa_should_stop_new_chats(current, desired, args.target_pods, ready)
             stop_now, at_max_since = should_stop_after_hold(
                 at_stop, args.hold_sec, at_max_since, time.monotonic()
             )
             if stop_now:
                 stop_load.set()
-            elif at_stop and not hold_announced:
-                hold_announced = True
                 print(
-                    f"[load] {hpa_stop_new_chats_at(args.target_pods)} GPUs — "
-                    "stop new chats; already-sent chats keep running",
+                    "[load] hold finished — stop new chats; already-sent chats keep running",
                     flush=True,
                 )
+            elif at_stop and not hold_announced:
+                hold_announced = True
+                print(hpa_hold_load_message(args.target_pods), flush=True)
             try:
                 await asyncio.wait_for(stop_load.wait(), timeout=args.hpa_poll_sec)
             except asyncio.TimeoutError:
@@ -626,7 +740,7 @@ async def run_test(args: argparse.Namespace) -> int:
         return 1
     if not summary["reached_target"]:
         print(
-            f"HPA did not scale to {args.target_pods} replicas under user→sandbox load.",
+            f"HPA did not keep {args.target_pods} Ready replicas under user→sandbox load.",
             file=sys.stderr,
         )
         return 1
@@ -650,7 +764,7 @@ def main() -> int:
     parser.add_argument("--prefix", default=os.environ.get("SANDBOX_PREFIX", ""))
     parser.add_argument("--output", default=os.environ.get("E2E_OUTPUT_DIR", "./e2e-results/hermes-v1"))
     parser.add_argument("--duration", type=int, default=int(os.environ.get("DURATION_SEC", "900")))
-    parser.add_argument("--timeout", type=int, default=int(os.environ.get("E2E_PROMPT_TIMEOUT_SEC", "180")))
+    parser.add_argument("--timeout", type=int, default=prompt_timeout_sec())
     parser.add_argument(
         "--inflight-per-user",
         type=int,

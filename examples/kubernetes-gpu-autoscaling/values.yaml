@@ -74,7 +74,8 @@ vllm:
   # max-model-len is strictly larger (official Nano-4B recipe uses 262144).
   maxModelLen: 131072
   gpuMemoryUtilization: 0.85
-  # One GPU per pod (see gpuScaling.perPodGpu) — keep at 1 unless you also change perPodGpu.
+  # One GPU per pod (see gpuScaling.perPodGpu). For Hermes + vLLM tensor
+  # parallel 2, set this and gpuScaling.perPodGpu to 2 together.
   tensorParallelSize: 1
   # Memory-backed /dev/shm for NCCL when tensorParallelSize > 1. Unused at the default of 1.
   shmSize: 16Gi

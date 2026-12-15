@@ -12,16 +12,18 @@
 #   E2E_USERS=10 ./scripts/render-sandboxes.sh hermes-vllm > .local/hermes-vllm-10.yaml
 #   nemoclaw apply --non-interactive --state-dir .local/gpu-autoscaling .local/hermes-vllm-10.yaml
 #
-# GPU util takes INFLIGHT and MAX_TOKENS on the client (Hermes 2 and 1024,
+# GPU util takes INFLIGHT and MAX_TOKENS on the client (Hermes 4 and 2048,
 # OpenClaw 4 and 2048, Deep Agents 3). Latency omits them. Hermes latency is
 # INFLIGHT=1 MAX_TOKENS=2048 in the code and ignores leftovers.
-#   INFLIGHT=2 MAX_TOKENS=1024 E2E_USERS=10 ./scripts/client-hermes.sh
+# Super 120B hit finish_reason=length at 1024; GPU util default is 2048.
+#   INFLIGHT=4 MAX_TOKENS=2048 E2E_USERS=10 MAX_REPLICAS_HOLD_SEC=60 ./scripts/client-hermes.sh
 #   E2E_USERS=10 ./scripts/client-hermes.sh
 # The DGX prints the HPA with ./scripts/get-hpa.sh -w.
 # This client does not set maxReplicas and does not print the HPA.
 #
 # Env: NEMOCLAW_V1_STATE_DIR (default .local/gpu-autoscaling), V1_NAMESPACE,
-# E2E_OUTPUT_DIR, DURATION_SEC.
+# E2E_OUTPUT_DIR, DURATION_SEC, E2E_PROMPT_TIMEOUT_SEC (default 0: wait until
+# fabric-agent-ctl returns).
 
 set -euo pipefail
 
@@ -46,7 +48,8 @@ if resolved="$(agent_common_resolve_state_dir "${NEMOCLAW_V1_STATE_DIR}")"; then
   export NEMOCLAW_V1_STATE_DIR="${resolved}"
 fi
 # hermes (default) or deepagents. client-deepagents.sh sets it.
-AGENT_KIND="${V1_AGENT_KIND:-hermes}"
+export V1_AGENT_KIND="${V1_AGENT_KIND:-hermes}"
+AGENT_KIND="${V1_AGENT_KIND}"
 INFERENCE_RUNTIME="${INFERENCE_RUNTIME:-$(agent_common_default_inference_runtime "${AGENT_KIND}")}"
 export INFERENCE_RUNTIME
 agent_common_validate_inference_runtime "${INFERENCE_RUNTIME}"
@@ -55,12 +58,14 @@ export INFERENCE_MODEL
 export NAMESPACE="${NAMESPACE:-nemoclaw-gpu}"
 export HPA_NAME="${HPA_NAME:-$(hpa_common_metrics_proxy_deployment)}"
 export DURATION_SEC="${DURATION_SEC:-900}"
-export E2E_PROMPT_TIMEOUT_SEC="${E2E_PROMPT_TIMEOUT_SEC:-180}"
+agent_common_export_prompt_timeout
 agent_common_export_demo_workload "${AGENT_KIND}"
 agent_common_export_client_tokens "${AGENT_KIND}"
 agent_common_export_client_inflight
-# Stop new chats at the target GPU count. Do not hold replicas or pause scale-down.
-export MAX_REPLICAS_HOLD_SEC="${MAX_REPLICAS_HOLD_SEC:-0}"
+# Hermes GPU util holds 60s at maxReplicas. 180s kept eight GPUs busy
+# after Super 6b already had the chat samples. Explicit 0 skips the hold.
+MAX_REPLICAS_HOLD_SEC="$(agent_common_resolve_max_replicas_hold_sec "${AGENT_KIND}")"
+export MAX_REPLICAS_HOLD_SEC
 export SCALE_DOWN_WAIT_LOOPS="${SCALE_DOWN_WAIT_LOOPS:-40}"
 export E2E_OUTPUT_DIR="${E2E_OUTPUT_DIR:-${RECIPE_DIR}/e2e-results/${AGENT_KIND}}"
 
@@ -86,7 +91,7 @@ hpa_max="$(kubectl get hpa "${HPA_NAME}" -n "${NAMESPACE}" -o jsonpath='{.spec.m
 
 echo "Client: $(agent_common_pairing_label "${AGENT_KIND}" "${INFERENCE_RUNTIME}"). ${E2E_USERS} end users → sandboxes ${E2E_USER_OFFSET} through $((E2E_USER_OFFSET + E2E_USERS - 1)) (1:1)."
 echo "inflight/user: ${INFLIGHT}  max_tokens: ${MAX_TOKENS}  HPA maxReplicas: ${hpa_max}"
-agent_common_print_load_banner "${DURATION_SEC}" "${MAX_REPLICAS_HOLD_SEC}" "${AGENT_KIND}"
+agent_common_print_load_banner "${DURATION_SEC}" "${MAX_REPLICAS_HOLD_SEC}" "${AGENT_KIND}" "${hpa_max}"
 
 unhealthy=0
 for ((i = E2E_USER_OFFSET; i < E2E_USER_OFFSET + E2E_USERS; i += 1)); do
@@ -149,6 +154,77 @@ print(f"pinned {path}")
 PY
     then
       fail "could not pin OpenClaw tools on ${name}"
+    fi
+  done
+fi
+
+# Hermes default max_tokens is often 1024. Super 120B hit finish_reason=length
+# and a repetition loop at that cap. Pin the GPU-util MAX_TOKENS (2048).
+# If a Fabric runtime.timeout_seconds file exists, raise it so a queued
+# turn can finish. This Hermes image has none; do not warn.
+if [[ "${AGENT_KIND}" == "hermes" ]]; then
+  echo "Pin Hermes model.max_tokens=${MAX_TOKENS} on ${E2E_USERS} sandboxes."
+  for ((i = E2E_USER_OFFSET; i < E2E_USER_OFFSET + E2E_USERS; i += 1)); do
+    name="$(printf '%s%04d' "${SANDBOX_PREFIX}" "${i}")"
+    if ! kubectl exec -i -n "${V1_NAMESPACE}" "${name}" -c agent -- \
+      env PIN_MAX_TOKENS="${MAX_TOKENS}" PIN_TIMEOUT_SECONDS=3600 \
+      PIN_MODEL="${INFERENCE_MODEL}" python3 - <<'PY'
+import json
+import os
+import pathlib
+import sys
+
+max_tokens = int(os.environ["PIN_MAX_TOKENS"])
+timeout_seconds = int(os.environ["PIN_TIMEOUT_SECONDS"])
+pin_model = os.environ.get("PIN_MODEL", "").strip()
+if max_tokens < 8:
+    print("PIN_MAX_TOKENS must be >= 8", file=sys.stderr)
+    raise SystemExit(1)
+if timeout_seconds < 1:
+    print("PIN_TIMEOUT_SECONDS must be >= 1", file=sys.stderr)
+    raise SystemExit(1)
+path = pathlib.Path("/sandbox/artifacts/.fabric/state/nvidia.fabric.hermes/assistant/config.yaml")
+cfg = json.loads(path.read_text())
+model = cfg.setdefault("model", {})
+if not isinstance(model, dict):
+    print("missing Hermes model config", file=sys.stderr)
+    raise SystemExit(1)
+model["max_tokens"] = max_tokens
+if pin_model:
+    model["default"] = pin_model
+path.write_text(json.dumps(cfg, indent=2) + "\n")
+if pin_model:
+    print(f"pinned {path} max_tokens={max_tokens} default={pin_model}")
+else:
+    print(f"pinned {path} max_tokens={max_tokens}")
+root = pathlib.Path("/sandbox/artifacts")
+updated = 0
+if root.is_dir():
+    for candidate in root.rglob("*"):
+        if candidate.suffix not in {".json", ".yaml"} or not candidate.is_file():
+            continue
+        if candidate.stat().st_size > 2_000_000:
+            continue
+        try:
+            text = candidate.read_text()
+        except OSError:
+            continue
+        if "timeout_seconds" not in text:
+            continue
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        runtime = data.get("runtime")
+        if not isinstance(runtime, dict) or "timeout_seconds" not in runtime:
+            continue
+        runtime["timeout_seconds"] = timeout_seconds
+        candidate.write_text(json.dumps(data, indent=2) + "\n")
+        updated += 1
+        print(f"pinned {candidate} timeout_seconds={timeout_seconds}")
+PY
+    then
+      fail "could not pin Hermes max_tokens on ${name}"
     fi
   done
 fi

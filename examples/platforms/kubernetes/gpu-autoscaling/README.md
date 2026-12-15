@@ -8,7 +8,8 @@ The [kubernetes-gpu-autoscaling chart](https://github.com/NVIDIA/nemoclaw-commun
 NemoClaw runs only the gateway and the sandboxes, which reach the chart's Service as [a model server in the cluster](../../../../docs/build-deploy/kubernetes.md#using-a-model-server-in-the-cluster).
 
 [openclaw-ollama.yaml](openclaw-ollama.yaml) declares two OpenClaw sandboxes, `user-0000` and `user-0001`, that use the chart's Ollama runtime.
-The chart also serves vLLM and NVIDIA NIM; [Choose a Pairing](#choose-a-pairing) lists what to change for those.
+[hermes-vllm.yaml](hermes-vllm.yaml) is the community 6b pairing on NemoClaw Agent Configs: two Hermes sandboxes on the chart's vLLM runtime, using the metrics-proxy ClusterIP Service `/v1` when `ENABLE_ENVOY_LB=0`.
+The chart also serves NVIDIA NIM; [Choose a Pairing](#choose-a-pairing) lists what to change for that.
 [two-runtimes.yaml](two-runtimes.yaml) declares a Hermes sandbox on the chart's vLLM runtime and an OpenClaw sandbox on its Ollama runtime, set up for [load.sh](load.sh), which sends prompts to the agents to load the GPUs.
 No automated test covers this procedure; [current limits](../../../../docs/resources/limits.md#platforms-models-and-placement) lists what else is untested.
 
@@ -22,7 +23,7 @@ No automated test covers this procedure; [current limits](../../../../docs/resou
 
 ## Install the Inference Chart
 
-The chart's `install-hpa.sh` installs, if missing, a Prometheus stack and Prometheus Adapter in `monitoring` and Envoy Gateway in `envoy-gateway-system`, then the chart as the Helm release `nemoclaw-gpu` in the namespace `nemoclaw-gpu`.
+The chart's `install-hpa.sh` installs, if missing, a Prometheus stack and Prometheus Adapter in `monitoring`, then the chart in namespace `nemoclaw-gpu`. `ENABLE_ENVOY_LB=0` skips Envoy Gateway; sandboxes use the metrics-proxy ClusterIP Service `/v1`. Without that flag, the script also installs Envoy Gateway in `envoy-gateway-system`.
 It waits until the first inference pod is ready, which includes the model download.
 Clone the chart at the revision these instructions were written against, then install it with the runtime for your pairing:
 
@@ -31,7 +32,9 @@ git clone https://github.com/NVIDIA/nemoclaw-community.git
 cd nemoclaw-community
 git checkout 17a5af9b7eac0a33cb3a2b2f82bc83585cee8595
 cd examples/recipes/nvidia/kubernetes-gpu-autoscaling
-INFERENCE_RUNTIME=ollama DCGM_NAMESPACE=gpu-operator MAX_REPLICAS=8 ./scripts/install-hpa.sh
+# OpenClaw: INFERENCE_RUNTIME=ollama
+# Hermes:   INFERENCE_RUNTIME=vllm RELEASE=nemoclaw-gpu-vllm
+INFERENCE_RUNTIME=ollama DCGM_NAMESPACE=gpu-operator MAX_REPLICAS=8 ENABLE_ENVOY_LB=0 ./scripts/install-hpa.sh
 ```
 
 Set `DCGM_NAMESPACE` to the namespace of the DCGM exporter, `gpu-operator` for the Helm-installed GPU Operator, and `MAX_REPLICAS` to the most GPU pods the chart may run.
@@ -75,8 +78,9 @@ To rotate it, follow [A Key You Supply to a Model Server on Another Platform](..
 
 ## Choose a Pairing
 
-The file pairs OpenClaw with Ollama.
-For another pairing, install the chart with its runtime and change the file's `harness.kind`, image, `model` and `maxTokens`:
+[openclaw-ollama.yaml](openclaw-ollama.yaml) pairs OpenClaw with Ollama.
+[hermes-vllm.yaml](hermes-vllm.yaml) pairs Hermes with vLLM (community recipe step 6b).
+For NIM, install the chart with that runtime and change the file's `harness.kind`, image, `model`, and `maxTokens`:
 
 | Pairing | `INFERENCE_RUNTIME` | `harness.kind` | Image | `model` | `maxTokens` |
 |---|---|---|---|---|---|
@@ -92,15 +96,15 @@ NemoClaw itself doesn't place NIM ([#12649](https://github.com/NVIDIA/NemoClaw/i
 
 ### Run Two Runtimes on Shared GPUs
 
-To serve Hermes with vLLM and OpenClaw with Ollama from the same GPUs, install the chart with its `install-runtimes.sh` instead of `install-hpa.sh`:
+To serve Hermes with vLLM and OpenClaw with Ollama from the same GPUs, install the chart twice with its `install-two-runtimes.sh` instead of `install-hpa.sh`:
 
 ```sh
-DCGM_NAMESPACE=gpu-operator MAX_REPLICAS=8 ./scripts/install-runtimes.sh
+DCGM_NAMESPACE=gpu-operator MAX_REPLICAS=8 ./scripts/install-two-runtimes.sh
 ```
 
-It installs the releases `nemoclaw-gpu-vllm` and `nemoclaw-gpu-ollama` in namespace `nemoclaw-gpu`, each with its own autoscaler whose ceiling is `MAX_REPLICAS`.
+It installs the release `nemoclaw-gpu-vllm` in the namespace of the same name, and `nemoclaw-gpu-ollama` likewise, each with its own autoscaler whose ceiling is `MAX_REPLICAS`.
 Both ceilings count the same GPUs, so a pod that doesn't fit stays Pending until the other runtime scales down.
-For each release, use namespace `nemoclaw-gpu` in [Find the Service and Key](#find-the-service-and-key): its Gateway is `<release>-metrics-proxy` and its key Secret is `<release>-metrics-proxy-inference-api`.
+For each release, use its name as the namespace and release in [Find the Service and Key](#find-the-service-and-key): its Gateway is `<release>-metrics-proxy` and its key Secret is `<release>-metrics-proxy-inference-api`.
 In the configuration, declare one inference provider and one inference per release, each with that release's key variable and model, and point each sandbox's `agent.inferenceRef` at the inference for its pairing, as [two-runtimes.yaml](two-runtimes.yaml) does with `GPU_VLLM_API_KEY` and `GPU_OLLAMA_API_KEY`.
 
 ## Deploy the Sandboxes
@@ -115,18 +119,20 @@ On a host of that architecture, from the NemoClaw repository root, build the age
 
 ```sh
 mkdir -p .local/gpu-autoscaling
-PLATFORM=linux/arm64 # or linux/amd64, to match the nodes
-cargo images build --platform "$PLATFORM" openclaw
-cargo images export-metadata nc-fabric:openclaw --output .local/openclaw.metadata.json
+PLATFORM=linux/amd64 # or linux/arm64, to match the nodes
+cargo images build --platform "$PLATFORM" hermes
+cargo images export-metadata nc-fabric:hermes --output .local/hermes.metadata.json
 ```
 
-For [two-runtimes.yaml](two-runtimes.yaml), build and export `hermes` as well, and set `HERMES_IMAGE_METADATA` and `OPENCLAW_IMAGE_METADATA` to the two bundles instead of `NEMOCLAW_AGENT_IMAGE_METADATA`.
+For [openclaw-ollama.yaml](openclaw-ollama.yaml), build and export `openclaw` into `NEMOCLAW_AGENT_IMAGE_METADATA`. For [two-runtimes.yaml](two-runtimes.yaml), build both images and set `HERMES_IMAGE_METADATA` and `OPENCLAW_IMAGE_METADATA`.
 
-Copy the file into the deployment directory:
+Copy the pairing file into the deployment directory. For Hermes:
 
 ```sh
-cp examples/platforms/kubernetes/gpu-autoscaling/openclaw-ollama.yaml .local/gpu-autoscaling/deployment.yaml
+cp examples/platforms/kubernetes/gpu-autoscaling/hermes-vllm.yaml .local/gpu-autoscaling/deployment.yaml
 ```
+
+For OpenClaw, copy [openclaw-ollama.yaml](openclaw-ollama.yaml) instead.
 
 In the copy, set:
 
@@ -143,12 +149,14 @@ From the deployment directory, preview the deployment, then apply it:
 ```sh
 cd .local/gpu-autoscaling
 export NEMOCLAW_CLUSTER_KUBECONFIG="$HOME/.kube/config"
-export NEMOCLAW_AGENT_IMAGE_METADATA="$PWD/../openclaw.metadata.json"
+# Hermes: hermes.metadata.json. OpenClaw: openclaw.metadata.json.
+export NEMOCLAW_AGENT_IMAGE_METADATA="$PWD/../hermes.metadata.json"
+export GPU_VLLM_API_KEY="$(kubectl --namespace nemoclaw-gpu get secret nemoclaw-gpu-vllm-metrics-proxy-inference-api -o jsonpath='{.data.api-key}' | base64 -d)"
 nemoclaw plan --state-dir state deployment.yaml
 nemoclaw apply --state-dir state deployment.yaml
 ```
 
-Apply creates the gateway in `nemoclaw-gpu-autoscaling` and starts an agent in each sandbox; it changes nothing in `nemoclaw-gpu`.
+Apply creates the gateway in the namespace the file names (`nemoclaw-v1-gpu-autoscaling` for Hermes, `nemoclaw-gpu-autoscaling` for OpenClaw) and starts an agent in each sandbox. It changes nothing in `nemoclaw-gpu`.
 Keep the state directory: destroy needs it.
 A running agent does not show that inference works; invoke one to check.
 
