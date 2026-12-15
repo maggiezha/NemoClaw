@@ -67,17 +67,9 @@ cargo ci tools
 ```
 
 The command also installs the test runner that `cargo ci` uses.
-`cargo ci` finds the installed compiler.
-Other Cargo commands, including the bundle builder, find only the compiler that `PROTOC` names or a `protoc` on `PATH`.
-If no `protoc` 36.2 is on `PATH`, set `PROTOC` to the installed compiler's absolute path:
-
-```sh
-export PROTOC="$PWD/.tools/protoc-36.2/bin/protoc"
-```
-
-In PowerShell, set `$env:PROTOC = "$PWD\.tools\protoc-36.2\bin\protoc.exe"` instead.
-Cargo runs build scripts in their package directories, so a relative path does not resolve.
-Another `protoc` 36.2 also works.
+Cargo commands run inside this checkout, including the bundle builder, use the installed compiler by default.
+The repository's Cargo configuration resolves its path from the checkout root, including when a build script runs in a package directory.
+To use another `protoc` 36.2, set `PROTOC` to its absolute path (`$env:PROTOC` in PowerShell); the explicit environment value overrides the default.
 
 ### Checking the Docker Image Store
 
@@ -329,7 +321,7 @@ For the rest of the cluster procedure, refer to [Kubernetes deployment](kubernet
 
 ### Agent Image Contents
 
-Agent images share a Python 3.14.10 base without pip.
+Agent images share a Python 3.14.11 base without pip.
 Only OpenClaw, Hermes, and Pi add Node.js 26.14.0 LTS: OpenClaw's CLI and the Pi adapter run on it, and Hermes's browser tool and `npx`-launched MCP servers require it.
 Image qualification checks that interpreter against every Python adapter's declared version range in the pinned Fabric source.
 
@@ -414,7 +406,7 @@ A model that needs preparation tools or patches uses an image that its recipe's 
 Refer to [inline recipes](../agents-inference/recipes.md).
 
 The llama.cpp image is llama.cpp's CUDA 13.5 server image with the supervisor added.
-Its CUDA 13.5, like the vLLM image's CUDA 13.0, needs NVIDIA driver 580 or newer.
+Its CUDA 13.5, like the vLLM image's CUDA 13.2, needs NVIDIA driver 580 or newer.
 
 ## Retained Sources and Compatibility
 

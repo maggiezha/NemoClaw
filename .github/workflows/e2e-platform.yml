@@ -47,10 +47,6 @@ on:
         description: Run the Docker and Kubernetes live suites; a run for the hardware cases alone skips them.
         type: boolean
         default: true
-      hcl-target:
-        description: With hcl-gpu, Live / HCL's hardware target, which runs on this platform.
-        type: string
-        default: rtx-pro-6000
       hcl-hosted:
         description: With hcl-gpu, also run the hosted cases in Live / HCL, as a manual run of the HCL cases does.
         type: boolean
@@ -95,9 +91,14 @@ jobs:
           hcl-cases: ${{ join(fromJSON(inputs.hcl-cases).runners['live-docker'], ',') }}
 
   live-kind:
-    name: E2E Kubernetes (kind) tests
-    # Runs when the plan selected a kind case: the suite runs only those.
+    name: E2E Kubernetes (kind) ${{ matrix.case }}
+    # Runs each kind case the plan selected in its own job, so that another
+    # case adds a runner rather than time to the slowest job.
     if: inputs.live-suites && fromJSON(inputs.hcl-cases).runners['live-kind'][0] != null
+    strategy:
+      fail-fast: false
+      matrix:
+        case: ${{ fromJSON(inputs.hcl-cases).runners['live-kind'] }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     permissions:
@@ -115,7 +116,8 @@ jobs:
           bundle: ${{ inputs.bundle }}
           images: ${{ inputs.images }}
           images-commit: ${{ inputs.live-images-commit }}
-          hcl-cases: ${{ join(fromJSON(inputs.hcl-cases).runners['live-kind'], ',') }}
+          hcl-cases: ${{ matrix.case }}
+          artifact-suffix: -${{ matrix.case }}
 
   # The selected HCL E2E cases that use NVIDIA hosted inference, from this
   # platform's test archive, bundle, and live images, like the live suites.
@@ -205,10 +207,14 @@ jobs:
   # those runners too. Live / HCL selects the Station and Spark cases itself.
   gpu:
     name: E2E GPU
-    if: inputs.hcl-gpu && (inputs.hcl-target != 'rtx-pro-6000' || fromJSON(inputs.hcl-cases).runners.gpu[0] != null)
+    if: inputs.hcl-gpu && (inputs.platform == 'linux_arm64' || fromJSON(inputs.hcl-cases).runners.gpu[0] != null)
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ inputs.platform == 'linux_arm64' && fromJSON(inputs.hcl-cases).arm64_targets || fromJSON('["rtx-pro-6000"]') }}
     uses: ./.github/workflows/hcl-e2e.yml
     with:
-      target: ${{ inputs.hcl-target }}
+      target: ${{ matrix.target }}
       hosted: ${{ inputs.hcl-hosted }}
       jobs: ${{ inputs.hcl-jobs }}
       cases: ${{ inputs.hcl-cases }}

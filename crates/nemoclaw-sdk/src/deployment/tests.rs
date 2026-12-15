@@ -47,6 +47,10 @@ fn bundled_openshell_access_follows_the_gateway_authentication() {
         assert!(reason.contains("development"), "{reason}");
         let mut oidc = serde_json::to_value(&cluster.spec.gateway).unwrap();
         oidc["target"]["kubernetes"]["authentication"]["profile"] = json!("oidc");
+        let reason = openshell_cli::unavailable(&serde_json::from_value(oidc.clone()).unwrap());
+        assert!(reason.unwrap().contains("expose"), "{reason:?}");
+        oidc["target"]["kubernetes"]["expose"] =
+            json!({"endpoint":"https://gateway.example.com:30080", "service":{"type":"NodePort"}});
         assert_eq!(
             openshell_cli::unavailable(&serde_json::from_value(oidc).unwrap()),
             None
@@ -1689,6 +1693,11 @@ pub(super) fn example_documents() -> Vec<(String, Document)> {
     fn walk(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
         for entry in fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
+            // The reference external gateway holds Helm values and Kubernetes manifests,
+            // not NemoClaw documents; the chart contract test renders them.
+            if path.ends_with("platforms/kubernetes/external-gateway") {
+                continue;
+            }
             if path.is_dir() {
                 walk(&path, found);
             } else if path
@@ -1954,33 +1963,13 @@ fn an_existing_issuers_token_reaches_gateway_only_runs() {
 /// kind added later, never becomes one plan requires.
 #[test]
 fn plan_passes_opentofu_only_the_references_plan_reads() {
-    fn yaml_files(directory: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {
-        for entry in std::fs::read_dir(directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                yaml_files(&path, files);
-            } else if path
-                .extension()
-                .is_some_and(|extension| extension == "yaml")
-            {
-                files.push(path);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    yaml_files(
-        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples"),
-        &mut files,
-    );
     let mut deferred = 0;
-    for path in files {
-        let document = Document::parse(std::fs::File::open(&path).unwrap()).unwrap();
+    for (name, document) in example_documents() {
         let passed = super::opentofu::plan_environment(&document);
         assert_eq!(
             passed.credential_names(),
             document.plan_credential_names(),
-            "{}",
-            path.display()
+            "{name}"
         );
         deferred += document.credential_names().len() - document.plan_credential_names().len();
     }
