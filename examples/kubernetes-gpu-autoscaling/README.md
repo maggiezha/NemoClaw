@@ -34,7 +34,7 @@ v1 has no release download and no published Fabric agent images ([#12638](https:
 
 One end user, one sandbox, one agent. `nemoclaw apply` installs a managed OpenShell gateway (`spec.gateway.target.kubernetes`) and starts `fabric-agent-ctl serve` in each sandbox. These files set `authentication.profile: development`. Only NemoClaw can mint those tokens.
 
-A load test sends each prompt with `kubectl exec` into `fabric-agent-ctl invoke`. That skips gateway auth. The operator command is `./scripts/invoke.sh`, which runs `openshell sandbox exec`. `development` gives the OpenShell CLI no token, so `invoke.sh` waits until you switch the file to `oidc` and register the gateway.
+Each pairing's client in step 6 sends prompts with `kubectl exec` into `fabric-agent-ctl invoke`. That skips gateway auth. The operator command is `./scripts/invoke.sh`, which runs `openshell sandbox exec`. `development` gives the OpenShell CLI no token, so `invoke.sh` waits until you switch the file to `oidc` and register the gateway. The [HPA-only load test](#hpa-only-load-test) is GPU inference only: it does not create those sandboxes.
 
 Inference is the GPU chart Service `/v1` above. Each sandbox reaches `/v1/models` and `/v1/chat/completions` through its attached `inferenceProviders` entry. Envoy, when installed, load-balances with LeastRequest. Each GPU pod is 2/2 Ready when healthy: the inference runtime (`ollama`, `vllm`, or `nim`) and `metrics-proxy` (auth, `/v1`, health, `/metrics`).
 
@@ -186,14 +186,14 @@ Idle replicas still hold GPUs. Steps 6a, 6b, and 6c apply only that pairing's sa
 
 A sandbox is ready when its `user-NNNN` pod is `1/1 Running`. When those pods are already Running, skip apply.
 
-[`render-sandboxes.sh`](scripts/render-sandboxes.sh) prints a wider file from the pairing YAML. It does not apply. It points the provider at that pairing's ClusterIP Service in `nemoclaw-gpu`. Put the real image digest and a new `metadata.uid` in that file before apply. `.local/` is gitignored. Do not commit it.
+[`render-sandboxes.sh`](scripts/render-sandboxes.sh) prints a wider file from the pairing YAML. It does not apply. It points the provider at that pairing's ClusterIP Service in `nemoclaw-gpu`. Put the real image digest and a new `metadata.uid` in that file before apply. The renderer does not substitute `image.ref`. `.local/` is gitignored. Do not commit it.
 
-| Step | File | Harness | Chart runtime | State directory | Namespace | Users |
-| --- | --- | --- | --- | --- | --- | --- |
-| [6a OpenClaw + Ollama](#6a-openclaw-with-ollama) | [`openclaw-ollama.yaml`](openclaw-ollama.yaml) | `nvidia.fabric.openclaw` | `ollama` | `.local/gpu-autoscaling-openclaw` | `nemoclaw-v1-gpu-autoscaling-openclaw` | `E2E_USERS=5` |
-| [6b Hermes + vLLM](#6b-hermes-with-vllm) | [`hermes-vllm.yaml`](hermes-vllm.yaml) | `nvidia.fabric.hermes` | `vllm` | `.local/gpu-autoscaling` | `nemoclaw-v1-gpu-autoscaling` | `E2E_USERS=10` |
-| [6c Deep Agents + NIM](#6c-deep-agents-with-nim) | [`deepagents-nim.yaml`](deepagents-nim.yaml) | `nvidia.fabric.langchain.deepagents` | `nim` | `.local/gpu-autoscaling-deepagents` | `nemoclaw-v1-gpu-autoscaling-dagent` | `E2E_USERS=10` |
-| [6d mixed](#6d-apply-the-mixed-sandboxes) | rendered `.local/openclaw-hermes.yaml` | OpenClaw and Hermes | `ollama` and `vllm`, one release each | `.local/gpu-autoscaling-mixed` | `nemoclaw-v1-gpu-autoscaling-mixed` | 2 OpenClaw, 6 Hermes |
+| Step | File | Harness | Chart runtime | State directory | Namespace | Users | Client |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| [6a OpenClaw + Ollama](#6a-openclaw-with-ollama) | [`openclaw-ollama.yaml`](openclaw-ollama.yaml) | `nvidia.fabric.openclaw` | `ollama` | `.local/gpu-autoscaling-openclaw` | `nemoclaw-v1-gpu-autoscaling-openclaw` | `E2E_USERS=5` | [`client-openclaw.sh`](scripts/client-openclaw.sh) |
+| [6b Hermes + vLLM](#6b-hermes-with-vllm) | [`hermes-vllm.yaml`](hermes-vllm.yaml) | `nvidia.fabric.hermes` | `vllm` | `.local/gpu-autoscaling` | `nemoclaw-v1-gpu-autoscaling` | `E2E_USERS=10` | [`client-hermes.sh`](scripts/client-hermes.sh) |
+| [6c Deep Agents + NIM](#6c-deep-agents-with-nim) | [`deepagents-nim.yaml`](deepagents-nim.yaml) | `nvidia.fabric.langchain.deepagents` | `nim` | `.local/gpu-autoscaling-deepagents` | `nemoclaw-v1-gpu-autoscaling-dagent` | `E2E_USERS=10` | [`client-deepagents.sh`](scripts/client-deepagents.sh) |
+| [6d mixed](#6d-apply-the-mixed-sandboxes) | rendered `.local/openclaw-hermes.yaml` | OpenClaw and Hermes | `ollama` and `vllm`, one release each | `.local/gpu-autoscaling-mixed` | `nemoclaw-v1-gpu-autoscaling-mixed` | 2 OpenClaw, 6 Hermes | [`client.sh`](scripts/client.sh) |
 
 Shared apply settings for 6a, 6b, and 6c:
 
@@ -203,7 +203,27 @@ export PATH="$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM}/bin:$PATH"
 export NEMOCLAW_CLUSTER_KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
 ```
 
-After the `user-NNNN` pods are Ready, start that pairing's client under [Load tests](#load-tests).
+Leave this watch running. Rows use the pairing names (`hermes-vllm`, `openclaw-ollama`, and `deepagents-nim` when NIM is installed). GPU UTIL, LATENCY, and TOK/S are always shown. Only `gpu_utilization` or `latency_avg` is the HPA scale signal; TOK/S is display-only.
+
+```bash
+./scripts/get-hpa.sh -w
+```
+
+`INFLIGHT` is concurrent chats per user. `MAX_TOKENS` is the maximum reply length. GPU utilization sets both flags on the client. Latency omits them (`INFLIGHT=1` and `MAX_TOKENS=2048` in the code). The client stops new chats at the HPA `maxReplicas` ceiling. Sandbox pods must be Ready before the client starts. Set `NEMOCLAW_V1_STATE_DIR` to that pairing's apply `--state-dir`. The client finds `terraform.tfstate` there or in `state/`. Switch one release with `NAMESPACE=<gpu-namespace> RELEASE=<release> ./scripts/set-hpa-metric.sh gpu_utilization|latency_avg`. For 6a, 6b, and 6c, that namespace is `nemoclaw-gpu`. For 6d, it is the Helm release name.
+
+The Fabric clients run next to the apply state and use `kubectl exec`. They do not serve the v0 Hermes HTTP port. Set `E2E_OUTPUT_DIR` to keep each run's logs apart. Recorded single-pairing runs are in [`RESULTS-6b.md`](RESULTS-6b.md) and [`RESULTS-6c.md`](RESULTS-6c.md). Super and Ultra overlays are in [`RESULTS-7.md`](RESULTS-7.md).
+
+Apply writes `terraform.tfstate` in that `--state-dir`, or in a `state/` subdirectory of it. Load clients and `invoke.sh` accept either path. Apply refuses to take over a namespace that already exists, including `nemoclaw-gpu`. OpenClaw, Hermes, and Deep Agents use separate namespaces, so 6a, 6b, and 6c can stay up beside each other. They cannot share a namespace with step 6d.
+
+If apply fails with `observation transport failed` while the gateway pod is not Ready, keep the state directory, wait until the gateway StatefulSet pod is `1/1 Ready`, then run the same `nemoclaw apply` again. Do not change `metadata.uid` or `--state-dir`.
+
+After apply, a gateway prompt is:
+
+```bash
+NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling ./scripts/invoke.sh
+```
+
+Use that pairing's state directory from the table. `development` gives that command no operator token. To use it, set `gateway.target.kubernetes.authentication.profile` to `oidc`, fill `openshell.gateway.oidc`, and set `token.env`. Export a bearer token, apply again with the same state directory, port-forward the gateway, and run `openshell gateway add`. Those `oidc` steps have not been run on a cluster. Until an issuer exists, keep `development` for apply. The load clients below do not need that token.
 
 #### 6a. OpenClaw with Ollama
 
@@ -220,11 +240,23 @@ nemoclaw apply --non-interactive --bundle "$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM
 kubectl get pods -n nemoclaw-v1-gpu-autoscaling-openclaw
 ```
 
-`render-sandboxes.sh` does not substitute `image.ref`. Copy the digest into the rendered YAML before apply.
+**GPU utilization.** HPA metric `gpu_utilization`, target 40%. `client-openclaw.sh` sends `INFLIGHT=4 MAX_TOKENS=2048`.
+
+```bash
+NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-ollama ./scripts/set-hpa-metric.sh gpu_utilization
+INFLIGHT=4 MAX_TOKENS=2048 E2E_USERS=5 ./scripts/client-openclaw.sh
+```
+
+**LLM latency.** HPA metric `latency_avg`, target 3000 ms. Omit `INFLIGHT` and `MAX_TOKENS`.
+
+```bash
+NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-ollama ./scripts/set-hpa-metric.sh latency_avg
+E2E_USERS=5 ./scripts/client-openclaw.sh
+```
 
 #### 6b. Hermes with vLLM
 
-Ten end users, one Hermes sandbox each, vLLM on the GPUs. The default chart uses one GPU per replica. For Super 120B BF16 (two GPUs per replica, HPA max 4) or Ultra 550B NVFP4 (four GPUs per replica, HPA max 2), install the overlay in [7. Large models across GPUs](#7-large-models-across-gpus) before or after this apply. Provider `gpu-vllm` is the vLLM metrics-proxy Service `/v1`; sandboxes call `/v1/models` and `/v1/chat/completions` with `GPU_VLLM_API_KEY` from the chart Secret. Public vLLM does not need NGC Secrets.
+Ten end users, one Hermes sandbox each, vLLM on the GPUs. The default chart uses one GPU per replica. For Super 120B BF16 (two GPUs per replica, HPA max 4) or Ultra 550B NVFP4 (four GPUs per replica, HPA max 2), install the overlay in [7. Large models across GPUs](#7-large-models-across-gpus) after this apply. Provider `gpu-vllm` is the vLLM metrics-proxy Service `/v1`; sandboxes call `/v1/models` and `/v1/chat/completions` with `GPU_VLLM_API_KEY` from the chart Secret. Public vLLM does not need NGC Secrets.
 
 ```bash
 export NEMOCLAW_AGENT_IMAGE_METADATA="${PWD}/.local/hermes.metadata.json"
@@ -236,9 +268,23 @@ nemoclaw apply --non-interactive --bundle "$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM
 kubectl get pods -n nemoclaw-v1-gpu-autoscaling
 ```
 
+**GPU utilization.** `INFLIGHT=4 MAX_TOKENS=2048` and `MAX_REPLICAS_HOLD_SEC=60`. For Super or Ultra, use the client in [7. Large models across GPUs](#7-large-models-across-gpus).
+
+```bash
+NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm ./scripts/set-hpa-metric.sh gpu_utilization
+INFLIGHT=4 MAX_TOKENS=2048 E2E_USERS=10 MAX_REPLICAS_HOLD_SEC=60 ./scripts/client-hermes.sh
+```
+
+**LLM latency.** Omit `INFLIGHT` and `MAX_TOKENS`.
+
+```bash
+NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm ./scripts/set-hpa-metric.sh latency_avg
+E2E_USERS=10 ./scripts/client-hermes.sh
+```
+
 #### 6c. Deep Agents with NIM
 
-Ten end users, one Deep Agents sandbox each, NIM `nvidia/nemotron-3-nano` on the GPUs. HPA scales `deepagents-nim` from 1 to 8. Provider `gpu-nim` is the NIM metrics-proxy Service `/v1`; sandboxes call `/v1/models` and `/v1/chat/completions` with `GPU_NIM_API_KEY` from the chart Secret. NIM needs the NGC Secrets from step 5.
+Ten end users, one Deep Agents sandbox each, NIM `nvidia/nemotron-3-nano` on the GPUs. HPA scales `deepagents-nim` from 1 to 8. Provider `gpu-nim` is the NIM metrics-proxy Service `/v1`; sandboxes call `/v1/models` and `/v1/chat/completions` with `GPU_NIM_API_KEY` from the chart Secret. NIM needs the NGC Secrets from step 5. Deep Agents has no remote HTTP client; run this next to the apply state.
 
 ```bash
 export NEMOCLAW_AGENT_IMAGE_METADATA="${PWD}/.local/deepagents.metadata.json"
@@ -250,13 +296,23 @@ nemoclaw apply --non-interactive --bundle "$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM
 kubectl get pods -n nemoclaw-v1-gpu-autoscaling-dagent
 ```
 
-Apply refuses to take over a namespace that already exists. OpenClaw, Hermes, and Deep Agents use separate namespaces, so 6a, 6b, and 6c can stay up beside each other. They cannot share a namespace with step 6d.
+**GPU utilization.** `INFLIGHT=3`.
 
-### 6d. Apply the mixed sandboxes
+```bash
+NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-nim ./scripts/set-hpa-metric.sh gpu_utilization
+INFLIGHT=3 E2E_USERS=10 ./scripts/client-deepagents.sh
+```
 
-One NemoClaw deployment: 2 OpenClaw sandboxes and 6 Hermes sandboxes in namespace `nemoclaw-v1-gpu-autoscaling-mixed`. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) reads [`openclaw-ollama.yaml`](openclaw-ollama.yaml) and [`hermes-vllm.yaml`](hermes-vllm.yaml), and attaches each pairing's ClusterIP Service `/v1` (`gpu-ollama`, `gpu-vllm`). Sandboxes call `/v1/models` and `/v1/chat/completions`. Apply leaves the GPU chart unchanged. Keep the `--state-dir`; destroy needs it.
+**LLM latency.** Omit `INFLIGHT`.
 
-The renderer copies harness settings from the pairing files, writes inference Service DNS in namespaces `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm`, and sets `gateway.target.kubernetes.namespace` to `nemoclaw-v1-gpu-autoscaling-mixed`. The default `metadata.name` is `gpu-autoscaling-openclaw-hermes` (at most 40 characters). It sets `gateway.target.kubernetes.context` from `GATEWAY_CONTEXT` or `kubectl config current-context`. Put each image digest in `OPENCLAW_IMAGE_REF` and `HERMES_IMAGE_REF`, or in the pairing files. NemoClaw rejects YAML anchors, aliases, and merge keys.
+```bash
+NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-nim ./scripts/set-hpa-metric.sh latency_avg
+E2E_USERS=10 ./scripts/client-deepagents.sh
+```
+
+#### 6d. Apply the mixed sandboxes
+
+One NemoClaw deployment: 2 OpenClaw sandboxes and 6 Hermes sandboxes in namespace `nemoclaw-v1-gpu-autoscaling-mixed`. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) reads [`openclaw-ollama.yaml`](openclaw-ollama.yaml) and [`hermes-vllm.yaml`](hermes-vllm.yaml), and attaches each pairing's ClusterIP Service `/v1` (`gpu-ollama`, `gpu-vllm`). The renderer copies harness settings from the pairing files, writes inference Service DNS in namespaces `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm`, and sets `gateway.target.kubernetes.namespace` to `nemoclaw-v1-gpu-autoscaling-mixed`. The default `metadata.name` is `gpu-autoscaling-openclaw-hermes` (at most 40 characters). It sets `gateway.target.kubernetes.context` from `GATEWAY_CONTEXT` or `kubectl config current-context`. Put each image digest in `OPENCLAW_IMAGE_REF` and `HERMES_IMAGE_REF`, or in the pairing files. NemoClaw rejects YAML anchors, aliases, and merge keys.
 
 When the charts already share namespace `nemoclaw-gpu`, set `GPU_NAMESPACE=nemoclaw-gpu` before you render, and read `GPU_OLLAMA_API_KEY` and `GPU_VLLM_API_KEY` from that namespace. When the images are only on some nodes, set `NEMOCLAW_TARGET_NODE` to that node's Kubernetes hostname. The renderer then pins every sandbox and sets `allow_driver_config` with `image_pull_policy: if_not_present` on the gateway.
 
@@ -276,113 +332,27 @@ nemoclaw apply --non-interactive --bundle "$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM
 kubectl get pods -n nemoclaw-v1-gpu-autoscaling-mixed
 ```
 
-`user-0000` and `user-0001` are OpenClaw. `user-0002` through `user-0007` are Hermes. Ready means each pod is `1/1 Running` in `nemoclaw-v1-gpu-autoscaling-mixed`. Skip apply when those pods are already Running there. To update an existing mixed deployment, set `MIXED_UID` (and `MIXED_NAME` if the applied name differs) to the live `metadata` values and keep the same `--state-dir`. Apply cannot move a deployment to another namespace; destroy it, then apply again with the same `--state-dir` and `MIXED_UID`.
+`user-0000` and `user-0001` are OpenClaw. `user-0002` through `user-0007` are Hermes. Skip apply when those pods are already Running. To update an existing mixed deployment, set `MIXED_UID` (and `MIXED_NAME` if the applied name differs) to the live `metadata` values and keep the same `--state-dir`. Apply cannot move a deployment to another namespace; destroy it, then apply again with the same `--state-dir` and `MIXED_UID`.
 
-Apply writes `terraform.tfstate` in that `--state-dir`, or in a `state/` subdirectory of it. Load clients and `invoke.sh` accept either path. Apply refuses to take over a namespace that already exists, including `nemoclaw-gpu`.
-
-If apply fails with `observation transport failed` while the gateway pod is not Ready, keep the state directory, wait until the gateway StatefulSet pod is `1/1 Ready`, then run the same `nemoclaw apply` again. Do not change `metadata.uid` or `--state-dir`.
-
-After the `user-NNNN` pods are Ready, start the client under [Load tests](#load-tests).
-
-After apply, a gateway prompt is:
+[`client.sh`](scripts/client.sh) switches both pairings to the named metric, then starts OpenClaw and Hermes together. Do not leave one release on GPU utilization and another on latency. GPU utilization starts OpenClaw with `INFLIGHT=4 MAX_TOKENS=2048`, 2 users, and offset 0, and Hermes with `INFLIGHT=2 MAX_TOKENS=2048`, 6 users, and offset 2. Lines are prefixed `[openclaw]` or `[hermes]`. Latency omits `INFLIGHT` and `MAX_TOKENS`. With no argument, both pairings start when every HPA already uses the same metric.
 
 ```bash
-NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling-mixed ./scripts/invoke.sh
-```
-
-`development` gives that command no operator token. To use it, set `gateway.target.kubernetes.authentication.profile` to `oidc`, fill `openshell.gateway.oidc`, and set `token.env`. Export a bearer token, apply again with the same state directory, port-forward the gateway, and run `openshell gateway add`. Those `oidc` steps have not been run on a cluster. Until an issuer exists, keep `development` for apply. The load clients below do not need that token.
-
-## Load tests
-
-The cluster serves inference and prints the HPA. A client only sends chats. The same client flags work from any host with kubectl and the apply state directory. The client does not set `maxReplicas` and does not print the HPA.
-
-Leave this watch running. It prints every GPU-chart HPA, pod, and GPU index in one terminal. Rows use the pairing names (`hermes-vllm`, `openclaw-ollama`, and `deepagents-nim` when NIM is installed). GPU UTIL, LATENCY, and TOK/S are always shown. Only `gpu_utilization` or `latency_avg` is the HPA scale signal; TOK/S is display-only. When a runtime omits `usage.completion_tokens`, TOK/S estimates from reply length / 4.
-
-```bash
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
-./scripts/get-hpa.sh -w
-```
-
-`INFLIGHT` is the concurrent chats per user. `MAX_TOKENS` is the maximum reply length. GPU utilization sets both flags on the client. Latency omits them (`INFLIGHT=1` and `MAX_TOKENS=2048` in the code). The HPA `maxReplicas` is the GPU ceiling. The client reads it and stops new chats there. The sandbox pods from apply must be Ready before the client starts. Set `NEMOCLAW_V1_STATE_DIR` to the apply `--state-dir` from that deployment. The client finds `terraform.tfstate` there or in `state/`. Switch one release with `NAMESPACE=<gpu-namespace> RELEASE=<release> ./scripts/set-hpa-metric.sh gpu_utilization|latency_avg`. For 6a, 6b, and 6c, that namespace is `nemoclaw-gpu`. For 6d, it is the Helm release name.
-
-#### 6a OpenClaw client
-
-[`client-openclaw.sh`](scripts/client-openclaw.sh) defaults to the 6a state directory and namespace. GPU utilization uses `INFLIGHT=4 MAX_TOKENS=2048`. Latency omits those flags.
-
-```bash
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
-NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-ollama ./scripts/set-hpa-metric.sh gpu_utilization
-INFLIGHT=4 MAX_TOKENS=2048 E2E_USERS=5 ./scripts/client-openclaw.sh
-```
-
-```bash
-NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-ollama ./scripts/set-hpa-metric.sh latency_avg
-E2E_USERS=5 ./scripts/client-openclaw.sh
-```
-
-#### 6b Hermes client
-
-[`client-hermes.sh`](scripts/client-hermes.sh) defaults to the 6b state directory and namespace. GPU utilization uses `INFLIGHT=4 MAX_TOKENS=2048` and holds max replicas for 60 seconds. For Super (HPA max 4) or Ultra (HPA max 2), use the client in [7. Large models across GPUs](#7-large-models-across-gpus).
-
-```bash
-NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm ./scripts/set-hpa-metric.sh gpu_utilization
-INFLIGHT=4 MAX_TOKENS=2048 E2E_USERS=10 MAX_REPLICAS_HOLD_SEC=60 ./scripts/client-hermes.sh
-```
-
-```bash
-NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm ./scripts/set-hpa-metric.sh latency_avg
-E2E_USERS=10 ./scripts/client-hermes.sh
-```
-
-#### 6c Deep Agents client
-
-[`client-deepagents.sh`](scripts/client-deepagents.sh) defaults to the 6c state directory and namespace. GPU utilization uses `INFLIGHT=3`. Deep Agents has no remote HTTP client; run this next to the apply state.
-
-```bash
-NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-nim ./scripts/set-hpa-metric.sh gpu_utilization
-INFLIGHT=3 E2E_USERS=10 ./scripts/client-deepagents.sh
-```
-
-```bash
-NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-nim ./scripts/set-hpa-metric.sh latency_avg
-E2E_USERS=10 ./scripts/client-deepagents.sh
-```
-
-#### 6d mixed client
-
-After the mixed sandbox pods are Ready, run [`client.sh`](scripts/client.sh) with `gpu_utilization` or `latency_avg`. That command switches both pairings to the named metric, then starts OpenClaw and Hermes together. Do not leave one release on GPU utilization and another on latency.
-
-GPU utilization:
-
-```bash
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
 export NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling-mixed
 export V1_NAMESPACE=nemoclaw-v1-gpu-autoscaling-mixed
 ./scripts/client.sh gpu_utilization
 ```
 
-That starts OpenClaw with `INFLIGHT=4 MAX_TOKENS=2048`, 2 users, and offset 0, and Hermes with `INFLIGHT=2 MAX_TOKENS=2048`, 6 users, and offset 2. Lines are prefixed `[openclaw]` or `[hermes]`.
-
-Latency. The same client omits `INFLIGHT` and `MAX_TOKENS`:
-
 ```bash
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
 export NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling-mixed
 export V1_NAMESPACE=nemoclaw-v1-gpu-autoscaling-mixed
 ./scripts/client.sh latency_avg
 ```
 
-`./scripts/client.sh` with no argument starts both pairings when every HPA already uses the same metric.
-
-The Fabric clients run next to the apply state and use `kubectl exec`. They do not serve the v0 Hermes HTTP port, so a host without that state cannot send chats to `:8642`.
-
-Set `E2E_OUTPUT_DIR` to keep each run's logs apart. The chart `maxReplicas` is 8. Recorded single-pairing runs in [`RESULTS-6b.md`](RESULTS-6b.md) and [`RESULTS-6c.md`](RESULTS-6c.md) peaked at 7 because another workload held one GPU.
-
 ## 7. Large models across GPUs
 
 Use this section when one vLLM replica needs more than one GPU. Complete [5. Install GPU inference](#5-install-gpu-inference) and [6b. Hermes with vLLM](#6b-hermes-with-vllm) first so the Hermes sandboxes exist. Then replace the live `nemoclaw-gpu-vllm` release with one overlay. Command-line `MAX_REPLICAS` and `HPA_VALUES` win over `local.env`. Keep `NEMOCLAW_TARGET_NODE` in `local.env` when GPU pods must stay on one node.
 
-A *replica* is one vLLM pod. *Tensor parallel size* (TP) is how many GPUs that one pod uses to hold a single copy of the model. HPA `maxReplicas` is the number of those pods, not the GPU count. Total GPUs at the HPA ceiling is `GPU_PER_POD × MAX_REPLICAS`. One 8-GPU node holds Super or Ultra, not both.
+A *replica* is one vLLM pod. *Tensor parallel size* (TP) is how many GPUs that one pod uses to hold a single copy of the model. HPA `maxReplicas` is the number of those pods, not the GPU count. Total GPUs at the HPA ceiling is `GPU_PER_POD × MAX_REPLICAS`. One 8-GPU node holds Super or Ultra, not both. Recorded 6b HPA polls for these overlays are in [`RESULTS-7.md`](RESULTS-7.md).
 
 | Layout | Super 120B BF16 | Ultra 550B NVFP4 |
 | --- | --- | --- |
@@ -509,7 +479,7 @@ To install Super and load it until 4 replicas are Ready, perform the following s
      ./scripts/client-hermes.sh
    ```
 
-The client prints that HPA wants 4 replicas while fewer are Ready, then that 4 replicas are Ready, holds 60 seconds, and waits for scale-down to 1 replica.
+The client prints that HPA wants 4 replicas while fewer are Ready, then that 4 replicas are Ready, holds 60 seconds, and waits for scale-down to 1 replica. A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 4 Ready replicas, then returned to 1, with 195 successful chats and 0 errors. The HPA poll is recorded in [`RESULTS-7.md`](RESULTS-7.md).
 
 ### Ultra 550B NVFP4 (4 GPUs per replica, 2 replicas)
 
@@ -544,11 +514,13 @@ To install Ultra and load it until 2 replicas are Ready, perform the following s
      ./scripts/client-hermes.sh
    ```
 
-The client prints that HPA wants 2 replicas while 1 is Ready, then that 2 replicas are Ready, holds 60 seconds of load on both, and waits for scale-down to 1 replica.
+The client prints that HPA wants 2 replicas while 1 is Ready, then that 2 replicas are Ready, holds 60 seconds of load on both, and waits for scale-down to 1 replica. A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 2 Ready replicas, then returned to 1, with 560 successful chats and 0 errors. HPA `currentReplicas` reached 2 in about 72 seconds. The second pod became Ready several minutes later. The HPA poll is recorded in [`RESULTS-7.md`](RESULTS-7.md).
 
-## HPA-only load
+## HPA-only load test
 
-`./scripts/hpa-load-test-dgx-8xh100.sh` checks that HPA can change GPU pod count from synthetic inference load in `files/load-generator.ts`. It does not create sandboxes. GPU utilization is the default. For latency:
+This check is GPU inference and HPA only. It does not run steps 6a–6d and it does not create sandboxes.
+
+`./scripts/hpa-load-test-dgx-8xh100.sh` drives synthetic chat completions from `files/load-generator.ts` so HPA can change GPU pod count. GPU utilization is the default. For latency:
 
 ```bash
 HPA_METRIC=latency_avg HPA_TARGET_LATENCY_MS=3000 ./scripts/hpa-load-test-dgx-8xh100.sh

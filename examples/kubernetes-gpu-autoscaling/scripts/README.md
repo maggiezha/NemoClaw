@@ -5,7 +5,7 @@
 
 # Scripts
 
-Setup and load-test steps live in [`../README.md`](../README.md). Pairing files are compared in [`../AGENT-SELECTION.md`](../AGENT-SELECTION.md). This page only names what each script does.
+Setup and the [HPA-only load test](../README.md#hpa-only-load-test) live in [`../README.md`](../README.md). Pairing files are compared in [`../AGENT-SELECTION.md`](../AGENT-SELECTION.md). This page only names what each script does.
 
 | Script | Purpose |
 | --- | --- |
