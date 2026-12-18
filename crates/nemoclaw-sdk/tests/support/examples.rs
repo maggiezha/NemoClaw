@@ -63,7 +63,7 @@ fn recipe_helm_charts_are_not_nemoclaw_examples() {
     assert!(
         names
             .iter()
-            .any(|name| name == "kubernetes-gpu-autoscaling/hermes-vllm.yaml")
+            .any(|name| name == "platforms/kubernetes/gpu-autoscaling/hermes-vllm.yaml")
     );
     assert!(names.iter().all(|name| !name.ends_with("Chart.yaml")));
     assert!(names.iter().all(|name| !name.contains("/templates/")));

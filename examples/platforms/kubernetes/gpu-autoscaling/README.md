@@ -23,7 +23,7 @@ Supported GPU inference runtimes are `ollama`, `vllm`, and `nim`. E2E pairings:
 
 The default chart uses one GPU per replica. Nemotron Super and Ultra use more than one GPU per replica; refer to [7. Large models across GPUs](#7-large-models-across-gpus).
 
-`nemoclaw apply` creates the gateway and sandboxes. The Helm chart in [`examples/kubernetes-gpu-autoscaling`](../../../kubernetes-gpu-autoscaling/) serves inference. Pairing files in this directory ([openclaw-ollama.yaml](openclaw-ollama.yaml), [hermes-vllm.yaml](hermes-vllm.yaml), [two-runtimes.yaml](two-runtimes.yaml)) are the NemoClaw Agent Configs. Stay in `examples/kubernetes-gpu-autoscaling` for every `./scripts/...` command.
+`nemoclaw apply` creates the gateway and sandboxes. The Helm chart in this directory serves inference. Pairing files in this directory ([openclaw-ollama.yaml](openclaw-ollama.yaml), [hermes-vllm.yaml](hermes-vllm.yaml), [deepagents-nim.yaml](deepagents-nim.yaml), [two-runtimes.yaml](two-runtimes.yaml)) are the NemoClaw Agent Configs. Stay in `examples/platforms/kubernetes/gpu-autoscaling` for every `./scripts/...` command.
 
 Kubernetes HPA scales those inference pods using a Pods **AverageValue** metric (average across Ready pods). Example metrics: **GPU utilization** (target **40%**) and **LLM latency** (target **3000 ms**). `./scripts/set-hpa-metric.sh` switches the metric without changing the runtime or the sandboxes.
 
@@ -70,7 +70,7 @@ List node architectures and pick the matching bundle and image platforms:
 kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.nodeInfo.architecture}{"\t"}GPUs={.status.allocatable.nvidia\\.com/gpu}{"\n"}{end}'
 ```
 
-Copy [`local.env.example`](../../../kubernetes-gpu-autoscaling/local.env.example) to `examples/kubernetes-gpu-autoscaling/local.env` (gitignored) and set at least:
+Copy [`local.env.example`](local.env.example) to `local.env` (gitignored) and set at least:
 
 - `DCGM_NAMESPACE` to the DCGM exporter namespace (`gpu-operator` for the Helm GPU Operator, `gpu-operator-resources` for the microk8s GPU addon).
 - `NEMOCLAW_TARGET_NODE` to one node's Kubernetes hostname when you must keep GPU pods on a single node of a shared cluster. Leave it unset to let the scheduler place them.
@@ -79,7 +79,7 @@ Copy [`local.env.example`](../../../kubernetes-gpu-autoscaling/local.env.example
 
 ## Quick start guide
 
-Set `NEMOCLAW_ROOT` to this checkout. Stay in `examples/kubernetes-gpu-autoscaling` for every `./scripts/...` command after the build steps.
+Set `NEMOCLAW_ROOT` to this checkout. Stay in `examples/platforms/kubernetes/gpu-autoscaling` for every `./scripts/...` command after the build steps.
 
 ```bash
 export NEMOCLAW_ROOT="$(git rev-parse --show-toplevel)"
@@ -133,12 +133,12 @@ Steps 6a, 6b, and 6d need OpenClaw (`openclaw-ollama.yaml`) and Hermes (`hermes-
 ```bash
 cd "$NEMOCLAW_ROOT"
 docker buildx version
-mkdir -p examples/kubernetes-gpu-autoscaling/.local
+mkdir -p examples/platforms/kubernetes/gpu-autoscaling/.local
 for agent in openclaw hermes deepagents; do
   cargo images build --platform "$IMAGE_PLATFORM" "$agent"
   docker image inspect "nc-fabric:${agent}" --format '{{index .RepoDigests 0}}'
   cargo images export-metadata "nc-fabric:${agent}" \
-    --output "examples/kubernetes-gpu-autoscaling/.local/${agent}.metadata.json"
+    --output "examples/platforms/kubernetes/gpu-autoscaling/.local/${agent}.metadata.json"
 done
 ```
 
@@ -154,7 +154,7 @@ ctr --address /run/containerd/containerd.sock -n k8s.io images tag \
   docker.io/library/nc-fabric@sha256:DIGEST
 ```
 
-Without that digest tag, `imagePullPolicy: IfNotPresent` still tries Docker Hub and the sandbox init container stays in `ErrImagePull`. When images live on only some nodes, pin the sandboxes in [Apply one pairing](#6-apply-one-pairing) or [Apply the mixed sandboxes](#6d-apply-the-mixed-sandboxes).
+Without that digest tag, `imagePullPolicy: IfNotPresent` still tries Docker Hub and the sandbox init container stays in `ErrImagePull`. When images live on only some nodes, pin the sandboxes in [E2E test with multiple end users and sandboxes](#6-e2e-test-with-multiple-end-users-and-sandboxes) or [Apply the mixed sandboxes](#6d-apply-the-mixed-sandboxes).
 
 ### 5. Install GPU inference
 
@@ -163,7 +163,7 @@ The installers do not create sandboxes. Run the matching installer before `nemoc
 For 6a, 6b, or 6c, `./scripts/install-runtimes.sh` installs Ollama, vLLM, and NIM in namespace `nemoclaw-gpu`. NIM needs NGC Secrets in that namespace first. Copy `secrets.env.example` to `secrets.env` and paste `NGC_API_KEY`. Do not commit `secrets.env`. To skip NIM, install only that pairing with `INFERENCE_RUNTIME` and `RELEASE` on `./scripts/install-hpa.sh`.
 
 ```bash
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
 DCGM_NAMESPACE=gpu-operator ENABLE_ENVOY_LB=0 ./scripts/install-runtimes.sh
 kubectl get deploy,hpa,pods -n nemoclaw-gpu
 ```
@@ -173,7 +173,7 @@ That command prints Deployments and HPAs `hermes-vllm`, `openclaw-ollama`, and `
 For 6d, install Ollama and vLLM in separate namespaces:
 
 ```bash
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
 DCGM_NAMESPACE=gpu-operator ENABLE_ENVOY_LB=0 ./scripts/install-two-runtimes.sh
 kubectl get deploy,hpa,pods -n nemoclaw-gpu-vllm
 kubectl get deploy,hpa,pods -n nemoclaw-gpu-ollama
@@ -187,25 +187,25 @@ Each GPU pod is 2/2 Ready when the runtime has the model and the metrics proxy a
 
 Idle replicas still hold GPUs. Steps 6a, 6b, and 6c apply only that pairing's sandboxes. Step 6d applies OpenClaw and Hermes together.
 
-### 6. Apply one pairing
+### 6. E2E test with multiple end users and sandboxes
 
 `nemoclaw apply` starts the agents. It creates the OpenShell gateway and one Fabric sandbox per user. Each sandbox runs `fabric-agent-ctl serve` and that pairing's harness. Apply leaves the GPU chart unchanged. Keep the `--state-dir`; destroy needs it.
 
 A sandbox is ready when its `user-NNNN` pod is `1/1 Running`. When those pods are already Running, skip apply.
 
-[`render-sandboxes.sh`](../../../kubernetes-gpu-autoscaling/scripts/render-sandboxes.sh) prints a wider file from the pairing YAML. It does not apply. It points the provider at that pairing's ClusterIP Service in `nemoclaw-gpu`. Put the real image digest and a new `metadata.uid` in that file before apply. The renderer does not substitute `image.ref`. `.local/` is gitignored. Do not commit it.
+[`render-sandboxes.sh`](scripts/render-sandboxes.sh) prints a wider file from the pairing YAML. It does not apply. It points the provider at that pairing's ClusterIP Service in `nemoclaw-gpu`. Put the real image digest and a new `metadata.uid` in that file before apply. The renderer does not substitute `image.ref`. `.local/` is gitignored. Do not commit it.
 
 | Step | File | Harness | Chart runtime | State directory | Namespace | Users | Client |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| [6a OpenClaw + Ollama](#6a-openclaw-with-ollama) | [`openclaw-ollama.yaml`](../../../kubernetes-gpu-autoscaling/openclaw-ollama.yaml) | `nvidia.fabric.openclaw` | `ollama` | `.local/gpu-autoscaling-openclaw` | `nemoclaw-v1-gpu-autoscaling-openclaw` | `E2E_USERS=5` | [`client-openclaw.sh`](../../../kubernetes-gpu-autoscaling/scripts/client-openclaw.sh) |
-| [6b Hermes + vLLM](#6b-hermes-with-vllm) | [`hermes-vllm.yaml`](../../../kubernetes-gpu-autoscaling/hermes-vllm.yaml) | `nvidia.fabric.hermes` | `vllm` | `.local/gpu-autoscaling` | `nemoclaw-v1-gpu-autoscaling` | `E2E_USERS=10` | [`client-hermes.sh`](../../../kubernetes-gpu-autoscaling/scripts/client-hermes.sh) |
-| [6c Deep Agents + NIM](#6c-deep-agents-with-nim) | [`deepagents-nim.yaml`](../../../kubernetes-gpu-autoscaling/deepagents-nim.yaml) | `nvidia.fabric.langchain.deepagents` | `nim` | `.local/gpu-autoscaling-deepagents` | `nemoclaw-v1-gpu-autoscaling-dagent` | `E2E_USERS=10` | [`client-deepagents.sh`](../../../kubernetes-gpu-autoscaling/scripts/client-deepagents.sh) |
-| [6d mixed](#6d-apply-the-mixed-sandboxes) | rendered `.local/openclaw-hermes.yaml` | OpenClaw and Hermes | `ollama` and `vllm`, one release each | `.local/gpu-autoscaling-mixed` | `nemoclaw-v1-gpu-autoscaling-mixed` | 2 OpenClaw, 6 Hermes | [`client.sh`](../../../kubernetes-gpu-autoscaling/scripts/client.sh) |
+| [6a OpenClaw + Ollama](#6a-openclaw-with-ollama) | [`openclaw-ollama.yaml`](openclaw-ollama.yaml) | `nvidia.fabric.openclaw` | `ollama` | `.local/gpu-autoscaling-openclaw` | `nemoclaw-v1-gpu-autoscaling-openclaw` | `E2E_USERS=5` | [`client-openclaw.sh`](scripts/client-openclaw.sh) |
+| [6b Hermes + vLLM](#6b-hermes-with-vllm) | [`hermes-vllm.yaml`](hermes-vllm.yaml) | `nvidia.fabric.hermes` | `vllm` | `.local/gpu-autoscaling` | `nemoclaw-v1-gpu-autoscaling` | `E2E_USERS=10` | [`client-hermes.sh`](scripts/client-hermes.sh) |
+| [6c Deep Agents + NIM](#6c-deep-agents-with-nim) | [`deepagents-nim.yaml`](deepagents-nim.yaml) | `nvidia.fabric.langchain.deepagents` | `nim` | `.local/gpu-autoscaling-deepagents` | `nemoclaw-v1-gpu-autoscaling-dagent` | `E2E_USERS=10` | [`client-deepagents.sh`](scripts/client-deepagents.sh) |
+| [6d mixed](#6d-apply-the-mixed-sandboxes) | rendered `.local/openclaw-hermes.yaml` | OpenClaw and Hermes | `ollama` and `vllm`, one release each | `.local/gpu-autoscaling-mixed` | `nemoclaw-v1-gpu-autoscaling-mixed` | 2 OpenClaw, 6 Hermes | [`client.sh`](scripts/client.sh) |
 
 Shared apply settings for 6a, 6b, and 6c:
 
 ```bash
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
 export PATH="$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM}/bin:$PATH"
 export NEMOCLAW_CLUSTER_KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
 ```
@@ -218,7 +218,7 @@ Leave this watch running. Rows use the pairing names (`hermes-vllm`, `openclaw-o
 
 `INFLIGHT` is concurrent chats per user. `MAX_TOKENS` is the maximum reply length. GPU utilization sets both flags on the client. Latency omits them (`INFLIGHT=1` and `MAX_TOKENS=2048` in the code). The client stops new chats at the HPA `maxReplicas` ceiling. Sandbox pods must be Ready before the client starts. Set `NEMOCLAW_V1_STATE_DIR` to that pairing's apply `--state-dir`. The client finds `terraform.tfstate` there or in `state/`. Switch one release with `NAMESPACE=<gpu-namespace> RELEASE=<release> ./scripts/set-hpa-metric.sh gpu_utilization|latency_avg`. For 6a, 6b, and 6c, that namespace is `nemoclaw-gpu`. For 6d, it is the Helm release name.
 
-The Fabric clients run next to the apply state and use `kubectl exec`. They do not publish a Hermes HTTP port on the cluster node. Set `E2E_OUTPUT_DIR` to keep each run's logs apart. Recorded single-pairing runs are in [`RESULTS-6b.md`](../../../kubernetes-gpu-autoscaling/RESULTS-6b.md) and [`RESULTS-6c.md`](../../../kubernetes-gpu-autoscaling/RESULTS-6c.md). Super and Ultra overlays are in [`RESULTS-7.md`](../../../kubernetes-gpu-autoscaling/RESULTS-7.md).
+The Fabric clients run next to the apply state and use `kubectl exec`. They do not publish a Hermes HTTP port on the cluster node. Set `E2E_OUTPUT_DIR` to keep each run's logs apart. Recorded single-pairing runs are in [`RESULTS-6b.md`](RESULTS-6b.md) and [`RESULTS-6c.md`](RESULTS-6c.md). Super and Ultra overlays are in [`RESULTS-7.md`](RESULTS-7.md).
 
 Apply writes `terraform.tfstate` in that `--state-dir`, or in a `state/` subdirectory of it. Load clients and `invoke.sh` accept either path. Apply refuses to take over a namespace that already exists, including `nemoclaw-gpu`. OpenClaw, Hermes, and Deep Agents use separate namespaces, so 6a, 6b, and 6c can stay up beside each other. They cannot share a namespace with step 6d.
 
@@ -319,12 +319,12 @@ E2E_USERS=10 ./scripts/client-deepagents.sh
 
 #### 6d. Apply the mixed sandboxes
 
-One NemoClaw deployment: 2 OpenClaw sandboxes and 6 Hermes sandboxes in namespace `nemoclaw-v1-gpu-autoscaling-mixed`. [`render-mixed-sandboxes.sh`](../../../kubernetes-gpu-autoscaling/scripts/render-mixed-sandboxes.sh) reads [`openclaw-ollama.yaml`](../../../kubernetes-gpu-autoscaling/openclaw-ollama.yaml) and [`hermes-vllm.yaml`](../../../kubernetes-gpu-autoscaling/hermes-vllm.yaml), and attaches each pairing's ClusterIP Service `/v1` (`gpu-ollama`, `gpu-vllm`). The renderer copies harness settings from the pairing files, writes inference Service DNS in namespaces `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm`, and sets `gateway.target.kubernetes.namespace` to `nemoclaw-v1-gpu-autoscaling-mixed`. The default `metadata.name` is `gpu-autoscaling-openclaw-hermes` (at most 40 characters). It sets `gateway.target.kubernetes.context` from `GATEWAY_CONTEXT` or `kubectl config current-context`. Put each image digest in `OPENCLAW_IMAGE_REF` and `HERMES_IMAGE_REF`, or in the pairing files. NemoClaw rejects YAML anchors, aliases, and merge keys.
+One NemoClaw deployment: 2 OpenClaw sandboxes and 6 Hermes sandboxes in namespace `nemoclaw-v1-gpu-autoscaling-mixed`. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) reads [`openclaw-ollama.yaml`](openclaw-ollama.yaml) and [`hermes-vllm.yaml`](hermes-vllm.yaml), and attaches each pairing's ClusterIP Service `/v1` (`gpu-ollama`, `gpu-vllm`). The renderer copies harness settings from the pairing files, writes inference Service DNS in namespaces `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm`, and sets `gateway.target.kubernetes.namespace` to `nemoclaw-v1-gpu-autoscaling-mixed`. The default `metadata.name` is `gpu-autoscaling-openclaw-hermes` (at most 40 characters). It sets `gateway.target.kubernetes.context` from `GATEWAY_CONTEXT` or `kubectl config current-context`. Put each image digest in `OPENCLAW_IMAGE_REF` and `HERMES_IMAGE_REF`, or in the pairing files. NemoClaw rejects YAML anchors, aliases, and merge keys.
 
 When the charts already share namespace `nemoclaw-gpu`, set `GPU_NAMESPACE=nemoclaw-gpu` before you render, and read `GPU_OLLAMA_API_KEY` and `GPU_VLLM_API_KEY` from that namespace. When the images are only on some nodes, set `NEMOCLAW_TARGET_NODE` to that node's Kubernetes hostname. The renderer then pins every sandbox and sets `allow_driver_config` with `image_pull_policy: if_not_present` on the gateway.
 
 ```bash
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
 export PATH="$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM}/bin:$PATH"
 export NEMOCLAW_CLUSTER_KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
 export NEMOCLAW_OPENCLAW_IMAGE_METADATA="${PWD}/.local/openclaw.metadata.json"
@@ -341,7 +341,7 @@ kubectl get pods -n nemoclaw-v1-gpu-autoscaling-mixed
 
 `user-0000` and `user-0001` are OpenClaw. `user-0002` through `user-0007` are Hermes. Skip apply when those pods are already Running. To update an existing mixed deployment, set `MIXED_UID` (and `MIXED_NAME` if the applied name differs) to the live `metadata` values and keep the same `--state-dir`. Apply cannot move a deployment to another namespace; destroy it, then apply again with the same `--state-dir` and `MIXED_UID`.
 
-[`client.sh`](../../../kubernetes-gpu-autoscaling/scripts/client.sh) switches both pairings to the named metric, then starts OpenClaw and Hermes together. Do not leave one release on GPU utilization and another on latency. GPU utilization starts OpenClaw with `INFLIGHT=4 MAX_TOKENS=2048`, 2 users, and offset 0, and Hermes with `INFLIGHT=2 MAX_TOKENS=2048`, 6 users, and offset 2. Lines are prefixed `[openclaw]` or `[hermes]`. Latency omits `INFLIGHT` and `MAX_TOKENS`. With no argument, both pairings start when every HPA already uses the same metric.
+[`client.sh`](scripts/client.sh) switches both pairings to the named metric, then starts OpenClaw and Hermes together. Do not leave one release on GPU utilization and another on latency. GPU utilization starts OpenClaw with `INFLIGHT=4 MAX_TOKENS=2048`, 2 users, and offset 0, and Hermes with `INFLIGHT=2 MAX_TOKENS=2048`, 6 users, and offset 2. Lines are prefixed `[openclaw]` or `[hermes]`. Latency omits `INFLIGHT` and `MAX_TOKENS`. With no argument, both pairings start when every HPA already uses the same metric.
 
 ```bash
 export NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling-mixed
@@ -359,12 +359,12 @@ export V1_NAMESPACE=nemoclaw-v1-gpu-autoscaling-mixed
 
 Use this section when one vLLM replica needs more than one GPU. Complete [5. Install GPU inference](#5-install-gpu-inference) and [6b. Hermes with vLLM](#6b-hermes-with-vllm) first so the Hermes sandboxes exist. Then replace the live `nemoclaw-gpu-vllm` release with one overlay. Command-line `MAX_REPLICAS` and `HPA_VALUES` win over `local.env`. Keep `NEMOCLAW_TARGET_NODE` in `local.env` when GPU pods must stay on one node.
 
-A *replica* is one vLLM pod. *Tensor parallel size* (TP) is how many GPUs that one pod uses to hold a single copy of the model. HPA `maxReplicas` is the number of those pods, not the GPU count. Total GPUs at the HPA ceiling is `GPU_PER_POD × MAX_REPLICAS`. One 8-GPU node holds Super or Ultra, not both. Recorded 6b HPA polls for these overlays are in [`RESULTS-7.md`](../../../kubernetes-gpu-autoscaling/RESULTS-7.md).
+A *replica* is one vLLM pod. *Tensor parallel size* (TP) is how many GPUs that one pod uses to hold a single copy of the model. HPA `maxReplicas` is the number of those pods, not the GPU count. Total GPUs at the HPA ceiling is `GPU_PER_POD × MAX_REPLICAS`. One 8-GPU node holds Super or Ultra, not both. Recorded 6b HPA polls for these overlays are in [`RESULTS-7.md`](RESULTS-7.md).
 
 | Layout | Super 120B BF16 | Ultra 550B NVFP4 |
 | --- | --- | --- |
 | Model | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4` |
-| Overlay | [`values-vllm-nemotron-3-super-bf16.yaml`](../../../kubernetes-gpu-autoscaling/values-vllm-nemotron-3-super-bf16.yaml) | [`values-vllm-nemotron-3-ultra-nvfp4.yaml`](../../../kubernetes-gpu-autoscaling/values-vllm-nemotron-3-ultra-nvfp4.yaml) |
+| Overlay | [`values-vllm-nemotron-3-super-bf16.yaml`](values-vllm-nemotron-3-super-bf16.yaml) | [`values-vllm-nemotron-3-ultra-nvfp4.yaml`](values-vllm-nemotron-3-ultra-nvfp4.yaml) |
 | `VLLM_TENSOR_PARALLEL_SIZE` (TP) | `2` | `4` |
 | `GPU_PER_POD` | `2` (must equal TP) | `4` (must equal TP) |
 | `MAX_REPLICAS` (HPA pods) | `4` | `2` |
@@ -387,7 +387,7 @@ These install flags select the layout:
 
 ### Scaling Across GPUs
 
-[`scale-across-gpus.sh`](../../../kubernetes-gpu-autoscaling/scripts/scale-across-gpus.sh) only prints a layout. It does not create or start HPA. After you `eval` the exports and run `install-hpa.sh`, those numbers land on the live objects: each vLLM pod requests `GPU_PER_POD` GPUs, and the HorizontalPodAutoscaler `spec.maxReplicas` is `MAX_REPLICAS`. HPA then scales replica count from 1 to that ceiling on GPU utilization or latency. It does not recompute tensor parallel size.
+[`scale-across-gpus.sh`](scripts/scale-across-gpus.sh) only prints a layout. It does not create or start HPA. After you `eval` the exports and run `install-hpa.sh`, those numbers land on the live objects: each vLLM pod requests `GPU_PER_POD` GPUs, and the HorizontalPodAutoscaler `spec.maxReplicas` is `MAX_REPLICAS`. HPA then scales replica count from 1 to that ceiling on GPU utilization or latency. It does not recompute tensor parallel size.
 
 Inputs are what you know. Outputs are what `install-hpa.sh` writes into the chart.
 
@@ -436,14 +436,14 @@ Run this once in the shell that will install and send chats:
 ```bash
 export NEMOCLAW_ROOT="$(git rev-parse --show-toplevel)"
 export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
 ```
 
 Leave this watch in another terminal:
 
 ```bash
 export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
-cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
 ./scripts/get-hpa.sh -w
 ```
 
@@ -455,7 +455,7 @@ kubectl get deploy,hpa hermes-vllm -n nemoclaw-gpu
 
 ### Super 120B BF16 (2 GPUs per replica, 4 replicas)
 
-NVIDIA's card documents that BF16 Super on B200 fits on two GPUs. One replica splits the model with TP=2. HPA may run four of those replicas, which fills eight GPUs. Do not pass `--enable-expert-parallel`. Overlay: [`values-vllm-nemotron-3-super-bf16.yaml`](../../../kubernetes-gpu-autoscaling/values-vllm-nemotron-3-super-bf16.yaml).
+NVIDIA's card documents that BF16 Super on B200 fits on two GPUs. One replica splits the model with TP=2. HPA may run four of those replicas, which fills eight GPUs. Do not pass `--enable-expert-parallel`. Overlay: [`values-vllm-nemotron-3-super-bf16.yaml`](values-vllm-nemotron-3-super-bf16.yaml).
 
 Install flags: `GPU_PER_POD=2 VLLM_TENSOR_PARALLEL_SIZE=2 MAX_REPLICAS=4`. Client flags: `INFLIGHT=4` with `MAX_REPLICAS_HOLD_SEC=60`.
 
@@ -464,7 +464,7 @@ To install Super and load it until 4 replicas are Ready, perform the following s
 1. Install the overlay:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
    NAMESPACE=nemoclaw-gpu INFERENCE_RUNTIME=vllm RELEASE=nemoclaw-gpu-vllm \
      INFERENCE_MODEL=nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16 \
      HPA_VALUES=values-vllm-nemotron-3-super-bf16.yaml \
@@ -476,7 +476,7 @@ To install Super and load it until 4 replicas are Ready, perform the following s
 2. Send chats until 4 replicas are Ready. `INFLIGHT=4` is 40 concurrent chats:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
    NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm \
      V1_NAMESPACE=nemoclaw-v1-gpu-autoscaling \
      NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling \
@@ -486,11 +486,11 @@ To install Super and load it until 4 replicas are Ready, perform the following s
      ./scripts/client-hermes.sh
    ```
 
-The client prints that HPA wants 4 replicas while fewer are Ready, then that 4 replicas are Ready, holds 60 seconds, and waits for scale-down to 1 replica. A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 4 Ready replicas, then returned to 1, with 195 successful chats and 0 errors. The HPA poll is recorded in [`RESULTS-7.md`](../../../kubernetes-gpu-autoscaling/RESULTS-7.md).
+The client prints that HPA wants 4 replicas while fewer are Ready, then that 4 replicas are Ready, holds 60 seconds, and waits for scale-down to 1 replica. A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 4 Ready replicas, then returned to 1, with 195 successful chats and 0 errors. The HPA poll is recorded in [`RESULTS-7.md`](RESULTS-7.md).
 
 ### Ultra 550B NVFP4 (4 GPUs per replica, 2 replicas)
 
-NVIDIA's card documents that NVFP4 Ultra on B200 fits on four GPUs. One replica splits the model with TP=4 and `--enable-expert-parallel`. HPA may run two of those replicas, which fills eight GPUs. Ultra BF16 needs eight B200 GPUs for one replica; this overlay is NVFP4. Overlay: [`values-vllm-nemotron-3-ultra-nvfp4.yaml`](../../../kubernetes-gpu-autoscaling/values-vllm-nemotron-3-ultra-nvfp4.yaml).
+NVIDIA's card documents that NVFP4 Ultra on B200 fits on four GPUs. One replica splits the model with TP=4 and `--enable-expert-parallel`. HPA may run two of those replicas, which fills eight GPUs. Ultra BF16 needs eight B200 GPUs for one replica; this overlay is NVFP4. Overlay: [`values-vllm-nemotron-3-ultra-nvfp4.yaml`](values-vllm-nemotron-3-ultra-nvfp4.yaml).
 
 Install flags: `GPU_PER_POD=4 VLLM_TENSOR_PARALLEL_SIZE=4 MAX_REPLICAS=2`. Client flags: `INFLIGHT=8` with `MAX_REPLICAS_HOLD_SEC=60`. Until replica 2 is Ready, every chat stays on replica 1; compile and autotune can show a few tens of percent on one GPU of the new pod.
 
@@ -499,7 +499,7 @@ To install Ultra and load it until 2 replicas are Ready, perform the following s
 1. Install the overlay:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
    NAMESPACE=nemoclaw-gpu INFERENCE_RUNTIME=vllm RELEASE=nemoclaw-gpu-vllm \
      INFERENCE_MODEL=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 \
      HPA_VALUES=values-vllm-nemotron-3-ultra-nvfp4.yaml \
@@ -511,7 +511,7 @@ To install Ultra and load it until 2 replicas are Ready, perform the following s
 2. Send chats until 2 replicas are Ready. `INFLIGHT=8` is 80 concurrent chats, so GPU utilization stays high after Envoy splits traffic across two replicas. `DURATION_SEC=3600` is a ceiling; the second replica can take many minutes to become Ready:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/kubernetes-gpu-autoscaling"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
    NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm \
      V1_NAMESPACE=nemoclaw-v1-gpu-autoscaling \
      NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling \
@@ -521,7 +521,7 @@ To install Ultra and load it until 2 replicas are Ready, perform the following s
      ./scripts/client-hermes.sh
    ```
 
-The client prints that HPA wants 2 replicas while 1 is Ready, then that 2 replicas are Ready, holds 60 seconds of load on both, and waits for scale-down to 1 replica. A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 2 Ready replicas, then returned to 1, with 560 successful chats and 0 errors. HPA `currentReplicas` reached 2 in about 72 seconds. The second pod became Ready several minutes later. The HPA poll is recorded in [`RESULTS-7.md`](../../../kubernetes-gpu-autoscaling/RESULTS-7.md).
+The client prints that HPA wants 2 replicas while 1 is Ready, then that 2 replicas are Ready, holds 60 seconds of load on both, and waits for scale-down to 1 replica. A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 2 Ready replicas, then returned to 1, with 560 successful chats and 0 errors. HPA `currentReplicas` reached 2 in about 72 seconds. The second pod became Ready several minutes later. The HPA poll is recorded in [`RESULTS-7.md`](RESULTS-7.md).
 
 ## HPA-only load test
 

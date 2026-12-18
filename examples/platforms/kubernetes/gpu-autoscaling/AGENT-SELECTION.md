@@ -5,7 +5,7 @@
 
 # Agent selection
 
-The [README quick start](README.md#quick-start) can apply one pairing ([6a](README.md#6a-openclaw-with-ollama), [6b](README.md#6b-hermes-with-vllm), [6c](README.md#6c-deep-agents-with-nim)) or OpenClaw and Hermes together ([6d](README.md#6d-apply-the-mixed-sandboxes)). Each pairing file in this directory is the template for that harness: a managed OpenShell gateway (`spec.gateway.target.kubernetes`), Fabric sandboxes, and an attached GPU chart Service `/v1` (`/v1/models` and `/v1/chat/completions`). [`render-sandboxes.sh`](scripts/render-sandboxes.sh) expands one file. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) combines OpenClaw and Hermes. Envoy is optional.
+The [README quick start](README.md#quick-start-guide) can apply one pairing ([6a](README.md#6a-openclaw-with-ollama), [6b](README.md#6b-hermes-with-vllm), [6c](README.md#6c-deep-agents-with-nim)) or OpenClaw and Hermes together ([6d](README.md#6d-apply-the-mixed-sandboxes)). Each pairing file in this directory is the template for that harness: a managed OpenShell gateway (`spec.gateway.target.kubernetes`), Fabric sandboxes, and an attached GPU chart Service `/v1` (`/v1/models` and `/v1/chat/completions`). [`render-sandboxes.sh`](scripts/render-sandboxes.sh) expands one file. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) combines OpenClaw and Hermes. Envoy is optional.
 
 | | OpenClaw + Ollama | Hermes + vLLM | Deep Agents + NIM |
 | --- | --- | --- | --- |

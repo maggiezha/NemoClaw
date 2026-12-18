@@ -10,8 +10,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXAMPLE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-# Pairing files live in this recipe. The schema is two levels up, in the NemoClaw checkout.
-V1_ROOT="${NEMOCLAW_V1_ROOT:-$(cd "${EXAMPLE_DIR}/../.." && pwd)}"
+# Pairing files live in this example. The schema is at the NemoClaw checkout root.
+V1_ROOT="${NEMOCLAW_V1_ROOT:-$(git -C "${EXAMPLE_DIR}" rev-parse --show-toplevel)}"
 SCHEMA="${V1_ROOT}/schemas/nemoclaw-v1alpha1.schema.json"
 GPU_NS="${GPU_NS:-nemoclaw-gpu}"
 V1_NS="nemoclaw-v1-gpu-autoscaling"

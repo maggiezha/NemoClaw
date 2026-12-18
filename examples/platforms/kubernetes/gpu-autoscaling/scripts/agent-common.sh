@@ -302,7 +302,7 @@ agent_common_start_hpa_timeline() {
 
 # Local-runtime ids this recipe's Helm chart can render (ollama | vllm | nim).
 # Which pairings are documented for each agent is official NemoClaw guidance —
-# refer to ../README.md#6-apply-one-pairing and
+# refer to ../README.md#6-e2e-test-with-multiple-end-users-and-sandboxes and
 # https://github.com/NVIDIA/NemoClaw/blob/main/docs/inference/choose-inference-provider.mdx.
 agent_common_validate_inference_runtime() {
   case "${1:-}" in
