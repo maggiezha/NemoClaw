@@ -16,7 +16,7 @@
 
 This example runs one Fabric sandbox per end user and scales GPU inference from 1 to N pods. The default chart uses one GPU per replica. Nemotron Super and Ultra use more than one GPU per replica; refer to [7. Large models across GPUs](#7-large-models-across-gpus). OpenClaw uses Ollama, Hermes uses vLLM, and Deep Agents uses NIM. `nemoclaw apply` creates the sandboxes. Steps 6a, 6b, and 6c each use that pairing's namespace. Step 6d uses namespace `nemoclaw-v1-gpu-autoscaling-mixed` and runs OpenClaw with Hermes on two GPU runtimes. The Helm chart in this directory serves inference. Steps 6a, 6b, and 6c install that pairing's runtime in namespace `nemoclaw-gpu`. Step 6d installs Ollama and vLLM in namespaces `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm`.
 
-The GPU Deployment, HPA, and pods are named by pairing: `openclaw-ollama`, `hermes-vllm`, or `deepagents-nim`. Steps 6a, 6b, 6c, and 6d each attach that pairing's GPU chart Service as `spec.inferenceProviders` (`api: openai-completions`), the same in-cluster model-server shape as [NVIDIA NemoClaw v1 GPU autoscaling](https://github.com/NVIDIA/NemoClaw/tree/v1/examples/platforms/kubernetes/gpu-autoscaling). Sandboxes call `/v1/models` and `/v1/chat/completions` on:
+The GPU Deployment, HPA, and pods are named by pairing: `openclaw-ollama`, `hermes-vllm`, or `deepagents-nim`. Steps 6a, 6b, 6c, and 6d each attach that pairing's GPU chart Service as `spec.inferenceProviders` (`api: openai-completions`). Sandboxes call `/v1/models` and `/v1/chat/completions` on:
 
 ```text
 http://<release>-metrics-proxy.<gpu-namespace>.svc.cluster.local:8081/v1
@@ -49,7 +49,7 @@ Confirm the following before you build or apply. Cluster setup belongs to the pl
 | Requirement | What to confirm |
 | --- | --- |
 | Client access | A kubeconfig and an exact context. NemoClaw never selects a context for you. |
-| Agent Sandbox | CRD `sandboxes.agents.x-k8s.io` and a controller in `agent-sandbox-system`. Without the API, the OpenShell chart's preflight stops the gateway install. See [Deploy to Kubernetes](../../docs/build-deploy/kubernetes.md#prerequisites). |
+| Agent Sandbox | CRD `sandboxes.agents.x-k8s.io` and a controller in `agent-sandbox-system`. Without the API, the OpenShell chart's preflight stops the gateway install. Refer to [Deploy to Kubernetes](../../docs/build-deploy/kubernetes.md#prerequisites). |
 | GPU nodes | Allocatable `nvidia.com/gpu`, NVIDIA GPU Operator, and a DCGM exporter. |
 | Metrics Server | Present so HPA can read resource metrics. |
 | Helm | Helm 3 or 4 on the client that runs `./scripts/install-runtimes.sh`. `nemoclaw apply` uses the bundled Helm provider and does not need a host Helm CLI. |
@@ -100,7 +100,7 @@ kubectl get --raw /apis/agents.x-k8s.io/v1alpha1 >/dev/null
 
 ### 3. Build the NemoClaw bundle
 
-`rust-toolchain.toml` selects Rust 1.99.1. `cargo ci tools` installs protobuf 36.2 under `.tools/protoc-36.2`. See [Build local artifacts](../../docs/build-deploy/build.md).
+`rust-toolchain.toml` selects Rust 1.100.0. `cargo ci tools` installs protobuf 36.2 under `.tools/protoc-36.2`. Refer to [Build local artifacts](../../docs/build-deploy/build.md).
 
 ```bash
 cd "$NEMOCLAW_ROOT"
@@ -113,13 +113,13 @@ export PATH="$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM}/bin:$PATH"
 nemoclaw --help
 ```
 
-`rustc --version` must print `rustc 1.99.1`. `protoc --version` must print `libprotoc 36.2`. Help must list `plan`, `apply`, `export`, and `destroy`. Keep this bundle unchanged while a deployment uses it.
+`rustc --version` must print `rustc 1.100.0`. `protoc --version` must print `libprotoc 36.2`. Help must list `plan`, `apply`, `export`, and `destroy`. Keep this bundle unchanged while a deployment uses it.
 
 `nemoclaw apply` does not need a host `openshell` binary. Install the OpenShell CLI at the version in [`versions.json`](../../versions.json) only if you will run `./scripts/invoke.sh` or `openshell` yourself. Do not install the OpenShell `.deb` package; that installer starts a local user gateway.
 
 ### 4. Build Fabric agent images
 
-v1 does not publish `nc-fabric` images. `cargo images build` needs Docker Buildx on a host whose architecture matches the sandbox nodes. See [Prepare agent images](../../docs/build-deploy/kubernetes.md#prepare-agent-images) and [Build agent images](../../docs/build-deploy/build.md#build-agent-images).
+This checkout does not publish `nc-fabric` images. `cargo images build` needs Docker Buildx on a host whose architecture matches the sandbox nodes. Refer to [Preparing Agent Images](../../docs/build-deploy/kubernetes.md#preparing-agent-images) and [Building Agent Images](../../docs/build-deploy/build.md#building-agent-images).
 
 Steps 6a, 6b, and 6d need OpenClaw (`openclaw-ollama.yaml`) and Hermes (`hermes-vllm.yaml`). Step 6c also needs Deep Agents (`deepagents-nim.yaml`).
 
