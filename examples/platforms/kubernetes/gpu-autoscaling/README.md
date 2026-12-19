@@ -359,111 +359,35 @@ When the charts share namespace `nemoclaw-gpu`, set `GPU_NAMESPACE=nemoclaw-gpu`
 
 ## 7. Large models across GPUs
 
-Use this section when one vLLM replica needs more than one GPU. Complete [5. Install GPU inference](#5-install-gpu-inference) and [6b. Hermes with vLLM](#6b-hermes-with-vllm) first so the Hermes sandboxes exist. Then replace the live `nemoclaw-gpu-vllm` release with one overlay. Command-line `MAX_REPLICAS` and `HPA_VALUES` win over `local.env`. Keep `NEMOCLAW_TARGET_NODE` in `local.env` when GPU pods must stay on one node.
+Use this section when one vLLM replica needs more than one GPU. Complete [5. Install GPU inference](#5-install-gpu-inference) and [6b. Hermes with vLLM](#6b-hermes-with-vllm) first so the Hermes sandboxes exist. Then replace the live `nemoclaw-gpu-vllm` release with one overlay. Command-line `MAX_REPLICAS` and `HPA_VALUES` win over `local.env`. Keep `NEMOCLAW_TARGET_NODE` in `local.env` when GPU pods must stay on one node. One 8-GPU node holds Super or Ultra, not both. Recorded 6b HPA polls are in [`RESULTS-7.md`](RESULTS-7.md).
 
-A *replica* is one vLLM pod. *Tensor parallel size* (TP) is how many GPUs that one pod uses to hold a single copy of the model. HPA `maxReplicas` is the number of those pods, not the GPU count. Total GPUs at the HPA ceiling is `GPU_PER_POD × MAX_REPLICAS`. One 8-GPU node holds Super or Ultra, not both. Recorded 6b HPA polls for these overlays are in [`RESULTS-7.md`](RESULTS-7.md).
+A replica is one vLLM pod. Tensor parallel size (TP) is how many GPUs that pod uses for one copy of the model. `VLLM_TENSOR_PARALLEL_SIZE` is vLLM `--tensor-parallel-size`. `GPU_PER_POD` is that pod's `nvidia.com/gpu` request. Set them to the same value; if they differ, `install-hpa.sh` treats `maxGpus` as a replica count and the HPA ceiling is wrong. HPA `maxReplicas` is pod count. Total GPUs at the ceiling is `GPU_PER_POD × MAX_REPLICAS`.
 
-| Layout | Super 120B BF16 | Ultra 550B NVFP4 |
-| --- | --- | --- |
-| Model | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4` |
-| Overlay | [`values-vllm-nemotron-3-super-bf16.yaml`](values-vllm-nemotron-3-super-bf16.yaml) | [`values-vllm-nemotron-3-ultra-nvfp4.yaml`](values-vllm-nemotron-3-ultra-nvfp4.yaml) |
-| `VLLM_TENSOR_PARALLEL_SIZE` (TP) | `2` | `4` |
-| `GPU_PER_POD` | `2` (must equal TP) | `4` (must equal TP) |
-| `MAX_REPLICAS` (HPA pods) | `4` | `2` |
-| GPUs when HPA is at max | 2 × 4 = 8 | 4 × 2 = 8 |
-| `--enable-expert-parallel` | No | Yes |
-| Client `INFLIGHT` | `4` (40 concurrent chats) | `8` (80 concurrent chats) |
-
-These install flags select the layout:
-
-| Flag | What it sets |
-| --- | --- |
-| `VLLM_TENSOR_PARALLEL_SIZE` | vLLM `--tensor-parallel-size`. GPUs that share one model copy inside one pod. |
-| `GPU_PER_POD` | `nvidia.com/gpu` request on that pod. Must equal TP, or `install-hpa.sh` treats `maxGpus` as a replica count and the HPA ceiling is wrong. |
-| `MAX_REPLICAS` | HPA ceiling in **pods**. Watch `REPLICAS` as replica count, not GPU count. |
-| `ENABLE_ENVOY_LB` | `1` installs Envoy LeastRequest so a new **Ready** replica receives chats. An unready replica gets no traffic. |
-| `ROLLOUT_TIMEOUT` | Seconds `install-hpa.sh` waits for the first Hugging Face download and startup. `14400` covers a multi-hour pull. |
-| `INFLIGHT` | Concurrent chats per sandbox. After HPA splits traffic, raise this so each Ready replica stays above the 40% GPU-util target. Ultra uses `8` because `4` was not enough for two replicas. |
-| `MAX_REPLICAS_HOLD_SEC` | Seconds to keep sending after every max replica is Ready. |
-| `DURATION_SEC` | Send ceiling if Ready replicas never reach `MAX_REPLICAS`. The second Ultra replica can take many minutes to compile before it is Ready. |
-
-### Scaling Across GPUs
-
-[`scale-across-gpus.sh`](scripts/scale-across-gpus.sh) only prints a layout. It does not create or start HPA. After you `eval` the exports and run `install-hpa.sh`, those numbers land on the live objects: each vLLM pod requests `GPU_PER_POD` GPUs, and the HorizontalPodAutoscaler `spec.maxReplicas` is `MAX_REPLICAS`. HPA then scales replica count from 1 to that ceiling on GPU utilization or latency. It does not recompute tensor parallel size.
-
-Inputs are what you know. Outputs are what `install-hpa.sh` writes into the chart.
-
-| Input | Flag | What it is |
-| --- | --- | --- |
-| Checkpoint size | `--model-size-gb` | Weight size in GB. Super BF16 is 247. |
-| Memory of one GPU | `--gpu-memory-gb` or `--gpu-type` | GB per GPU. `--gpu-type b200` is 192. |
-| GPUs on the node | `--node-gpus` | Available GPU count. An 8-GPU DGX B200 is 8. |
-| Named model | `--model super` or `--model ultra` | Fills checkpoint size, overlay, and NVIDIA's published GPU count when that is larger than the ceiling. |
+[`scale-across-gpus.sh`](scripts/scale-across-gpus.sh) prints TP and maxReplicas from checkpoint size, GPU memory, and node GPU count:
 
 ```text
 Minimum GPUs per model = ceiling(checkpoint size ÷ GPU memory)
 Maximum replicas = floor(available GPUs ÷ GPUs per pod)
 ```
 
-| Output | Super 2-GPU example | Ultra 4-GPU example | Where `install-hpa.sh` puts it |
-| --- | --- | --- | --- |
-| `GPU_PER_POD` | 2 | 4 | Pod `nvidia.com/gpu` request. Fixed for the release. |
-| `VLLM_TENSOR_PARALLEL_SIZE` | 2 | 4 | vLLM `--tensor-parallel-size`. Must equal `GPU_PER_POD`. Fixed for the release. |
-| `MAX_REPLICAS` | 4 | 2 | HPA `spec.maxReplicas`. HPA scales **pod** count up to this number. |
-| `MAX_GPUS` | 8 | 8 | Chart `autoscaling.maxGpus` (the node GPU count). |
+| Layout | Super 120B BF16 | Ultra 550B NVFP4 |
+| --- | --- | --- |
+| Model | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4` |
+| Overlay | [`values-vllm-nemotron-3-super-bf16.yaml`](values-vllm-nemotron-3-super-bf16.yaml) | [`values-vllm-nemotron-3-ultra-nvfp4.yaml`](values-vllm-nemotron-3-ultra-nvfp4.yaml) |
+| `VLLM_TENSOR_PARALLEL_SIZE` (TP) | `2` | `4` |
+| `GPU_PER_POD` | `2` | `4` |
+| `MAX_REPLICAS` (HPA pods) | `4` | `2` |
+| GPUs when HPA is at max | 2 × 4 = 8 | 4 × 2 = 8 |
+| `--enable-expert-parallel` | No | Yes |
+| Client `INFLIGHT` | `4` (40 concurrent chats) | `8` (80 concurrent chats) |
 
-The Super 120B BF16 run on an 8-GPU NVIDIA DGX B200 used a 247 GB checkpoint and 192 GB per GPU: ceiling(247 ÷ 192) = 2, so TP=2, then floor(8 ÷ 2) = 4 replicas. That ceiling is a lower bound for the weights. Cache, a 90% GPU memory budget, and runtime overhead need extra memory, and the runtime must support the chosen parallelism.
-
-Named Super and Ultra keep NVIDIA's published GPU count when it is larger than that ceiling (Ultra NVFP4 is four B200 GPUs, not two).
-
-To print Super or Ultra exports for an 8-GPU B200 node, run:
-
-```bash
-eval "$(./scripts/scale-across-gpus.sh --model super --gpu-type b200 --node-gpus 8)"
-eval "$(./scripts/scale-across-gpus.sh --model ultra --gpu-type b200 --node-gpus 8)"
-```
-
-To plan from sizes instead of a named model:
-
-```bash
-./scripts/scale-across-gpus.sh --model-size-gb 247 --gpu-memory-gb 192 --node-gpus 8
-```
-
-`eval` sets the outputs in this shell. `install-hpa.sh` then copies `MAX_REPLICAS` onto HPA and `GPU_PER_POD` onto each pod. The Super and Ultra procedures below still pass those flags so a copy-paste install matches the recorded layout.
-
-Set `KUBECONFIG` to a kubeconfig that can list `nemoclaw-gpu/hermes-vllm`. If kubectl has no current context, the client reports that the GPU Deployment is missing. Set `NEMOCLAW_V1_STATE_DIR` to the 6b apply `--state-dir`. The commands below use `.local/gpu-autoscaling`, the same path as step 6b.
-
-Run this once in the shell that will install and send chats:
-
-```bash
-export NEMOCLAW_ROOT="$(git rev-parse --show-toplevel)"
-export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
-cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
-```
-
-Leave this watch in another terminal:
-
-```bash
-export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
-cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
-./scripts/get-hpa.sh -w
-```
-
-The client keeps sending until the HPA `maxReplicas` count is Ready, then holds that load for 60 seconds. HPA `REPLICAS` is replica count, not GPU count. Confirm the layout after install:
-
-```bash
-kubectl get deploy,hpa hermes-vllm -n nemoclaw-gpu
-```
+Each layout uses the same order: install the overlay, confirm the idle HPA, leave the watch in another terminal, then send chats.
 
 ### Super 120B BF16 (2 GPUs per replica, 4 replicas)
 
-NVIDIA's card documents that BF16 Super on B200 fits on two GPUs. One replica splits the model with TP=2. HPA may run four of those replicas, which fills eight GPUs. Do not pass `--enable-expert-parallel`. Overlay: [`values-vllm-nemotron-3-super-bf16.yaml`](values-vllm-nemotron-3-super-bf16.yaml).
-
-Install flags: `GPU_PER_POD=2 VLLM_TENSOR_PARALLEL_SIZE=2 MAX_REPLICAS=4`. Client flags: `INFLIGHT=4` with `MAX_REPLICAS_HOLD_SEC=60`.
-
 To install Super and load it until 4 replicas are Ready, perform the following steps:
 
-1. Install the overlay:
+1. Install the overlay. `install-hpa.sh` returns when replica 1 is Ready:
 
    ```bash
    cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
@@ -475,7 +399,21 @@ To install Super and load it until 4 replicas are Ready, perform the following s
      ./scripts/install-hpa.sh
    ```
 
-2. Send chats until 4 replicas are Ready. `INFLIGHT=4` is 40 concurrent chats:
+2. Confirm the idle HPA. Expect 1 Ready replica and `MAXPODS` 4. HPA `REPLICAS` is replica count, not GPU count:
+
+   ```bash
+   kubectl get deploy,hpa hermes-vllm -n nemoclaw-gpu
+   ./scripts/get-hpa.sh
+   ```
+
+3. Leave this watch in another terminal:
+
+   ```bash
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
+   ./scripts/get-hpa.sh -w
+   ```
+
+4. Send chats until 4 replicas are Ready. The client holds that load for 60 seconds, then waits for scale-down to 1:
 
    ```bash
    cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
@@ -488,17 +426,17 @@ To install Super and load it until 4 replicas are Ready, perform the following s
      ./scripts/client-hermes.sh
    ```
 
-The client prints that HPA wants 4 replicas while fewer are Ready, then that 4 replicas are Ready, holds 60 seconds, and waits for scale-down to 1 replica. A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 4 Ready replicas, then returned to 1, with 195 successful chats and 0 errors. The HPA poll is recorded in [`RESULTS-7.md`](RESULTS-7.md).
+   While the client holds, the watch shows replica count. `kubectl get deploy,hpa hermes-vllm -n nemoclaw-gpu` prints `4/4` at peak.
+
+A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 4 Ready replicas, then returned to 1, with 195 successful chats and 0 errors.
 
 ### Ultra 550B NVFP4 (4 GPUs per replica, 2 replicas)
 
-NVIDIA's card documents that NVFP4 Ultra on B200 fits on four GPUs. One replica splits the model with TP=4 and `--enable-expert-parallel`. HPA may run two of those replicas, which fills eight GPUs. Ultra BF16 needs eight B200 GPUs for one replica; this overlay is NVFP4. Overlay: [`values-vllm-nemotron-3-ultra-nvfp4.yaml`](values-vllm-nemotron-3-ultra-nvfp4.yaml).
-
-Install flags: `GPU_PER_POD=4 VLLM_TENSOR_PARALLEL_SIZE=4 MAX_REPLICAS=2`. Client flags: `INFLIGHT=8` with `MAX_REPLICAS_HOLD_SEC=60`. Until replica 2 is Ready, every chat stays on replica 1; compile and autotune can show a few tens of percent on one GPU of the new pod.
+Ultra BF16 needs eight B200 GPUs for one replica; this overlay is NVFP4.
 
 To install Ultra and load it until 2 replicas are Ready, perform the following steps:
 
-1. Install the overlay:
+1. Install the overlay. `install-hpa.sh` returns when replica 1 is Ready:
 
    ```bash
    cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
@@ -510,7 +448,21 @@ To install Ultra and load it until 2 replicas are Ready, perform the following s
      ./scripts/install-hpa.sh
    ```
 
-2. Send chats until 2 replicas are Ready. `INFLIGHT=8` is 80 concurrent chats, so GPU utilization stays high after Envoy splits traffic across two replicas. `DURATION_SEC=3600` is a ceiling; the second replica can take many minutes to become Ready:
+2. Confirm the idle HPA. Expect 1 Ready replica and `MAXPODS` 2. HPA `REPLICAS` is replica count, not GPU count:
+
+   ```bash
+   kubectl get deploy,hpa hermes-vllm -n nemoclaw-gpu
+   ./scripts/get-hpa.sh
+   ```
+
+3. Leave this watch in another terminal:
+
+   ```bash
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
+   ./scripts/get-hpa.sh -w
+   ```
+
+4. Send chats until 2 replicas are Ready. `DURATION_SEC=3600` is a ceiling; until replica 2 is Ready, every chat stays on replica 1, and compile and autotune can show a few tens of percent on one GPU of the new pod. The client holds that load for 60 seconds, then waits for scale-down to 1:
 
    ```bash
    cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling"
@@ -523,7 +475,9 @@ To install Ultra and load it until 2 replicas are Ready, perform the following s
      ./scripts/client-hermes.sh
    ```
 
-The client prints that HPA wants 2 replicas while 1 is Ready, then that 2 replicas are Ready, holds 60 seconds of load on both, and waits for scale-down to 1 replica. A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 2 Ready replicas, then returned to 1, with 560 successful chats and 0 errors. HPA `currentReplicas` reached 2 in about 72 seconds. The second pod became Ready several minutes later. The HPA poll is recorded in [`RESULTS-7.md`](RESULTS-7.md).
+   While the client holds, the watch shows replica count. `kubectl get deploy,hpa hermes-vllm -n nemoclaw-gpu` prints `2/2` at peak.
+
+A recorded 6b run on an 8-GPU NVIDIA DGX B200 reached 2 Ready replicas, then returned to 1, with 560 successful chats and 0 errors. HPA `currentReplicas` reached 2 in about 72 seconds. The second pod became Ready several minutes later.
 
 ## HPA-only load test
 
