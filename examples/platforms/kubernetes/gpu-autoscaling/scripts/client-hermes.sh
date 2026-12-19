@@ -123,12 +123,15 @@ paths = glob.glob("/sandbox/tmp/nemo-fabric-openclaw-*/openclaw.json")
 if not paths:
     print("missing Fabric OpenClaw config", file=sys.stderr)
     raise SystemExit(1)
-path = pathlib.Path(paths[0])
+path = pathlib.Path(max(paths, key=lambda p: pathlib.Path(p).stat().st_mtime))
 cfg = json.loads(path.read_text())
-tools = cfg.setdefault("tools", {})
-if not isinstance(tools, dict):
-    tools = {}
-    cfg["tools"] = tools
+tools = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
+# Rewriting openclaw.json while the Gateway runs can 401 the adapter token.
+# A start with tools.enabled=[] already writes deny=["*"].
+if tools.get("deny") == ["*"] or tools.get("profile") == "minimal":
+    print(f"already pinned {path}")
+    raise SystemExit(0)
+cfg["tools"] = tools
 tools["profile"] = "minimal"
 deny = tools.get("deny")
 if not isinstance(deny, list):
