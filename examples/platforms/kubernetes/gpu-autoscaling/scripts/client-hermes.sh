@@ -107,8 +107,9 @@ for ((i = E2E_USER_OFFSET; i < E2E_USER_OFFSET + E2E_USERS; i += 1)); do
 done
 ((unhealthy == 0)) || fail "client will not send chats until every sandbox pod is Ready"
 
-# Fabric OpenClaw writes /sandbox/tmp/nemo-fabric-openclaw-*/openclaw.json with no tools
-# block, so llama3.2:3b hangs on ask_user until the 290s Fabric deadline.
+# Fabric OpenClaw writes openclaw.json with no tools block, so llama3.2:3b
+# hangs on ask_user until the 290s Fabric deadline. Current Fabric 0.8.0
+# keeps the file under artifacts; older layouts used /sandbox/tmp.
 if [[ "${AGENT_KIND}" == "openclaw" ]]; then
   echo "Pin OpenClaw tools.profile=minimal on ${E2E_USERS} sandboxes."
   for ((i = E2E_USER_OFFSET; i < E2E_USER_OFFSET + E2E_USERS; i += 1)); do
@@ -120,6 +121,9 @@ import pathlib
 import sys
 
 paths = glob.glob("/sandbox/tmp/nemo-fabric-openclaw-*/openclaw.json")
+paths += glob.glob(
+    "/sandbox/artifacts/.fabric/state/nvidia.fabric.openclaw/*/fabric/openclaw.json"
+)
 if not paths:
     print("missing Fabric OpenClaw config", file=sys.stderr)
     raise SystemExit(1)

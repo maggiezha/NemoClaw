@@ -87,4 +87,30 @@ check_pairing openclaw-ollama 5 nemoclaw-gpu-ollama-metrics-proxy GPU_OLLAMA_API
 check_pairing hermes-vllm 10 nemoclaw-gpu-vllm-metrics-proxy GPU_VLLM_API_KEY nvidia.fabric.hermes
 check_pairing deepagents-nim 10 nemoclaw-gpu-nim-metrics-proxy GPU_NIM_API_KEY nvidia.fabric.langchain.deepagents
 
+digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+ref="docker.io/library/nc-fabric@${digest}"
+pinned="$(
+  OPENCLAW_IMAGE_REF="${ref}" NEMOCLAW_TARGET_NODE=dgx-19 \
+    "${SCRIPT_DIR}/render-sandboxes.sh" openclaw-ollama 2
+)"
+RENDERED="${pinned}" python3 - <<'PY'
+import os
+import yaml
+
+doc = yaml.safe_load(os.environ["RENDERED"])
+want = "docker.io/library/nc-fabric@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+for name, sandbox in doc["spec"]["sandboxes"].items():
+    got = sandbox["image"]["ref"]
+    if got != want:
+        raise SystemExit(f"{name} image.ref {got}")
+    host = sandbox["driverConfig"]["kubernetes"]["pod"]["node_selector"]["kubernetes.io/hostname"]
+    if host != "dgx-19":
+        raise SystemExit(f"{name} node_selector {host}")
+drivers = doc["spec"]["gateway"]["config"]["openshell.drivers.kubernetes"]
+if drivers.get("allow_driver_config") is not True:
+    raise SystemExit("missing allow_driver_config")
+policy = drivers.get("image_pull_policy")
+if policy != "if_not_present":
+    raise SystemExit(f"image_pull_policy {policy}")
+PY
 echo "OK: 6a/6b/6c attach each GPU chart Service /v1 with NVIDIA v1 gateway.target"

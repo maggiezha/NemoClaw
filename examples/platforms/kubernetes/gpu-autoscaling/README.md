@@ -193,7 +193,7 @@ Idle replicas still hold GPUs. Steps 6a, 6b, and 6c apply only that pairing's sa
 
 A sandbox is ready when its `user-NNNN` pod is `1/1 Running`. When those pods are already Running, skip apply.
 
-[`render-sandboxes.sh`](scripts/render-sandboxes.sh) prints a wider file from the pairing YAML. It does not apply. It points the provider at that pairing's ClusterIP Service in `nemoclaw-gpu`. Put the real image digest and a new `metadata.uid` in that file before apply. The renderer does not substitute `image.ref`. `.local/` is gitignored. Do not commit it.
+[`render-sandboxes.sh`](scripts/render-sandboxes.sh) prints a wider file from the pairing YAML. It does not apply. It points the provider at that pairing's ClusterIP Service in `nemoclaw-gpu`. Put the real image digest in `OPENCLAW_IMAGE_REF`, `HERMES_IMAGE_REF`, or `DEEPAGENTS_IMAGE_REF` (or edit `image.ref` in the rendered file) and a new `metadata.uid` before apply. When `NEMOCLAW_TARGET_NODE` is set, the renderer pins every sandbox to that node and sets `allow_driver_config` with `image_pull_policy: if_not_present`. `.local/` is gitignored. Do not commit it.
 
 | Step | File | Harness | Chart runtime | State directory | Namespace | Users | Client |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -218,7 +218,7 @@ Leave this watch running. Rows use the pairing names (`hermes-vllm`, `openclaw-o
 
 `INFLIGHT` is concurrent chats per user. `MAX_TOKENS` is the maximum reply length. GPU utilization sets both flags on the client. Latency omits them (`INFLIGHT=1` and `MAX_TOKENS=2048` in the code). The client stops new chats at the HPA `maxReplicas` ceiling. Sandbox pods must be Ready before the client starts. Set `NEMOCLAW_V1_STATE_DIR` to that pairing's apply `--state-dir`. The client finds `terraform.tfstate` there or in `state/`. Switch one release with `NAMESPACE=<gpu-namespace> RELEASE=<release> ./scripts/set-hpa-metric.sh gpu_utilization|latency_avg`. For 6a, 6b, and 6c, that namespace is `nemoclaw-gpu`. For 6d, it is the Helm release name.
 
-The Fabric clients run next to the apply state and use `kubectl exec`. They do not publish a Hermes HTTP port on the cluster node. Set `E2E_OUTPUT_DIR` to keep each run's logs apart. Recorded single-pairing runs are in [`RESULTS-6b.md`](RESULTS-6b.md) and [`RESULTS-6c.md`](RESULTS-6c.md). Mixed OpenClaw and Hermes on shared 1-GPU charts is in [`RESULTS-6d.md`](RESULTS-6d.md). Super and Ultra overlays are in [`RESULTS-7.md`](RESULTS-7.md).
+The Fabric clients run next to the apply state and use `kubectl exec`. They do not publish a Hermes HTTP port on the cluster node. Set `E2E_OUTPUT_DIR` to keep each run's logs apart. Recorded single-pairing runs are in [`RESULTS-6a.md`](RESULTS-6a.md), [`RESULTS-6b.md`](RESULTS-6b.md), and [`RESULTS-6c.md`](RESULTS-6c.md). Mixed OpenClaw and Hermes on shared 1-GPU charts is in [`RESULTS-6d.md`](RESULTS-6d.md). Super and Ultra overlays are in [`RESULTS-7.md`](RESULTS-7.md).
 
 Apply writes `terraform.tfstate` in that `--state-dir`, or in a `state/` subdirectory of it. Load clients and `invoke.sh` accept either path. Apply refuses to take over a namespace that already exists, including `nemoclaw-gpu`. OpenClaw, Hermes, and Deep Agents use separate namespaces, so 6a, 6b, and 6c can stay up beside each other. They cannot share a namespace with step 6d.
 
@@ -500,11 +500,15 @@ nemoclaw destroy --non-interactive --bundle "$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFO
   --state-dir .local/gpu-autoscaling-mixed
 ```
 
+When you switch from one of 6a, 6b, 6c, or 6d to another, destroy the previous pairing's state directory, then helm uninstall only the GPU releases that pairing used and that the next pairing does not need. Leave Prometheus, DCGM, and Envoy in place. An idle replica of another runtime still holds one GPU, so 6a, 6b, or 6c cannot reach 8 Ready pods until that release is gone.
+
 `./scripts/hpa-reset.sh` restores an idle HPA without deleting the release. Remove the GPU releases when you are finished with inference. For 6a, 6b, or 6c:
 
 ```bash
 helm uninstall nemoclaw-gpu-vllm nemoclaw-gpu-ollama nemoclaw-gpu-nim -n nemoclaw-gpu
 ```
+
+To keep the next pairing's runtime, omit that release from `helm uninstall`.
 
 For 6d:
 

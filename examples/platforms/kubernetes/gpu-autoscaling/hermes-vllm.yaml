@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # yaml-language-server: $schema=../../../../schemas/nemoclaw-v1alpha1.schema.json
 # Hermes + vLLM. Install the GPU Helm chart with INFERENCE_RUNTIME=vllm first.
-# NemoClaw creates nothing for the chart. Replace metadata.uid, the cluster
-# context, and every image digest before apply. Set
+# The default 6b chart is Nano on one GPU per replica. Super and Ultra overlays
+# are in README section 7. NemoClaw creates nothing for the chart. Replace
+# metadata.uid, the cluster context, and every image digest before apply. Set
 # NEMOCLAW_AGENT_IMAGE_METADATA from `cargo images export-metadata`. Set
 # GPU_VLLM_API_KEY from Secret nemoclaw-gpu-vllm-metrics-proxy-inference-api.
 apiVersion: nemoclaw.nvidia.com/v1alpha1
@@ -36,7 +37,7 @@ spec:
         - name: primary
           providerRef: gpu-vllm
           overrides:
-            model: nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16
+            model: nvidia/NVIDIA-Nemotron-3-Nano-4B-FP8
             maxTokens: 2048
   sandboxes:
     user-0000:
