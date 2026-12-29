@@ -25,7 +25,7 @@ Supported GPU inference runtimes are `ollama`, `vllm`, and `nim`. E2E pairings:
 
 The default chart uses one GPU per replica. Nemotron Super and Ultra use more than one GPU per replica; refer to [7. Large models across GPUs](#7-large-models-across-gpus).
 
-`nemoclaw apply` creates the gateway and sandboxes. The Helm chart in this directory serves inference. Pairing files in this directory ([openclaw-ollama.yaml](openclaw-ollama.yaml), [hermes-vllm.yaml](hermes-vllm.yaml), [deepagents-nim.yaml](deepagents-nim.yaml), [two-runtimes.yaml](two-runtimes.yaml)) are the NemoClaw Agent Configs. Stay in `examples/platforms/kubernetes/gpu-autoscaling-complete` for every `./scripts/...` command.
+`nemoclaw apply` creates the gateway and sandboxes. The Helm chart in this directory serves inference. Pairing files in this directory ([openclaw-ollama.yaml](openclaw-ollama.yaml), [hermes-vllm.yaml](hermes-vllm.yaml), [deepagents-nim.yaml](deepagents-nim.yaml), [two-runtimes.yaml](two-runtimes.yaml)) are the NemoClaw Agent Configs. Stay in `examples/platforms/kubernetes/gpu-autoscaling-k8s` for every `./scripts/...` command.
 
 Kubernetes HPA scales those inference pods using a Pods **AverageValue** metric (average across Ready pods). Example metrics: **GPU utilization** (target **40%**) and **LLM latency** (target **3000 ms**). `./scripts/set-hpa-metric.sh` switches the metric without changing the runtime or the sandboxes. Replica count is not GPU work: HPA can reach **8 Ready** while most GPUs stay idle. Refer to [Envoy LeastRequest for Busy GPUs](#envoy-leastrequest-for-busy-gpus).
 
@@ -105,7 +105,7 @@ Copy [`local.env.example`](local.env.example) to `local.env` (gitignored) and se
 
 ## Quick start guide
 
-Set `NEMOCLAW_ROOT` to this checkout. Stay in `examples/platforms/kubernetes/gpu-autoscaling-complete` for every `./scripts/...` command after the build steps.
+Set `NEMOCLAW_ROOT` to this checkout. Stay in `examples/platforms/kubernetes/gpu-autoscaling-k8s` for every `./scripts/...` command after the build steps.
 
 ```bash
 export NEMOCLAW_ROOT="$(git rev-parse --show-toplevel)"
@@ -159,12 +159,12 @@ Steps 6a, 6b, and 6d need OpenClaw (`openclaw-ollama.yaml`) and Hermes (`hermes-
 ```bash
 cd "$NEMOCLAW_ROOT"
 docker buildx version
-mkdir -p examples/platforms/kubernetes/gpu-autoscaling-complete/.local
+mkdir -p examples/platforms/kubernetes/gpu-autoscaling-k8s/.local
 for agent in openclaw hermes deepagents; do
   cargo images build --platform "$IMAGE_PLATFORM" "$agent"
   docker image inspect "nc-fabric:${agent}" --format '{{index .RepoDigests 0}}'
   cargo images export-metadata "nc-fabric:${agent}" \
-    --output "examples/platforms/kubernetes/gpu-autoscaling-complete/.local/${agent}.metadata.json"
+    --output "examples/platforms/kubernetes/gpu-autoscaling-k8s/.local/${agent}.metadata.json"
 done
 ```
 
@@ -189,7 +189,7 @@ The installers do not create sandboxes. Run the matching installer before `nemoc
 For 6a, 6b, or 6c, `./scripts/install-runtimes.sh` installs Ollama, vLLM, and NIM in namespace `nemoclaw-gpu`. NIM needs NGC Secrets in that namespace first. Copy `secrets.env.example` to `secrets.env` and paste `NGC_API_KEY`. Do not commit `secrets.env`. To skip NIM, install only that pairing with `INFERENCE_RUNTIME` and `RELEASE` on `./scripts/install-hpa.sh`.
 
 ```bash
-cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
 DCGM_NAMESPACE=gpu-operator ENABLE_ENVOY_LB=1 ./scripts/install-runtimes.sh
 kubectl get deploy,hpa,pods -n nemoclaw-gpu
 ```
@@ -199,7 +199,7 @@ That command prints Deployments and HPAs `hermes-vllm`, `openclaw-ollama`, and `
 For 6d, install Ollama and vLLM in separate namespaces:
 
 ```bash
-cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
 DCGM_NAMESPACE=gpu-operator ENABLE_ENVOY_LB=1 ./scripts/install-two-runtimes.sh
 kubectl get deploy,hpa,pods -n nemoclaw-gpu-vllm
 kubectl get deploy,hpa,pods -n nemoclaw-gpu-ollama
@@ -231,7 +231,7 @@ A sandbox is ready when its `user-NNNN` pod is `1/1 Running`. When those pods ar
 Shared apply settings for 6a, 6b, and 6c:
 
 ```bash
-cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
 export PATH="$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM}/bin:$PATH"
 export NEMOCLAW_CLUSTER_KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
 ```
@@ -351,7 +351,7 @@ One NemoClaw deployment: four OpenClaw sandboxes and four Hermes sandboxes in na
 When the charts already share namespace `nemoclaw-gpu`, set `GPU_NAMESPACE=nemoclaw-gpu` before you render, and read `GPU_OLLAMA_API_KEY` and `GPU_VLLM_API_KEY` from that namespace. When the images are only on some nodes, set `NEMOCLAW_TARGET_NODE` to that node's Kubernetes hostname. The renderer then pins every sandbox and sets `allow_driver_config` with `image_pull_policy: if_not_present` on the gateway.
 
 ```bash
-cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
 export PATH="$NEMOCLAW_ROOT/dist/${BUNDLE_PLATFORM}/bin:$PATH"
 export NEMOCLAW_CLUSTER_KUBECONFIG="${KUBECONFIG:-$HOME/.kube/config}"
 export NEMOCLAW_OPENCLAW_IMAGE_METADATA="${PWD}/.local/openclaw.metadata.json"
@@ -418,7 +418,7 @@ To install Super and load it until 4 replicas are Ready, perform the following s
 1. Install the overlay. `install-hpa.sh` returns when replica 1 is Ready:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
    NAMESPACE=nemoclaw-gpu INFERENCE_RUNTIME=vllm RELEASE=nemoclaw-gpu-vllm \
      INFERENCE_MODEL=nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16 \
      HPA_VALUES=values-vllm-nemotron-3-super-bf16.yaml \
@@ -437,14 +437,14 @@ To install Super and load it until 4 replicas are Ready, perform the following s
 3. Leave this watch in another terminal:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
    ./scripts/get-hpa.sh -w
    ```
 
 4. Send chats until 4 replicas are Ready. The client holds that load for 60 seconds, then waits for scale-down to 1:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
    NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm \
      V1_NAMESPACE=nemoclaw-v1-gpu-autoscaling \
      NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling \
@@ -467,7 +467,7 @@ To install Ultra and load it until 2 replicas are Ready, perform the following s
 1. Install the overlay. `install-hpa.sh` returns when replica 1 is Ready:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
    NAMESPACE=nemoclaw-gpu INFERENCE_RUNTIME=vllm RELEASE=nemoclaw-gpu-vllm \
      INFERENCE_MODEL=nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4 \
      HPA_VALUES=values-vllm-nemotron-3-ultra-nvfp4.yaml \
@@ -486,14 +486,14 @@ To install Ultra and load it until 2 replicas are Ready, perform the following s
 3. Leave this watch in another terminal:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
    ./scripts/get-hpa.sh -w
    ```
 
 4. Send chats until 2 replicas are Ready. `DURATION_SEC=3600` is a ceiling; until replica 2 is Ready, every chat stays on replica 1, and compile and autotune can show a few tens of percent on one GPU of the new pod. The client holds that load for 60 seconds, then waits for scale-down to 1:
 
    ```bash
-   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-complete"
+   cd "$NEMOCLAW_ROOT/examples/platforms/kubernetes/gpu-autoscaling-k8s"
    NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm \
      V1_NAMESPACE=nemoclaw-v1-gpu-autoscaling \
      NEMOCLAW_V1_STATE_DIR=.local/gpu-autoscaling \
