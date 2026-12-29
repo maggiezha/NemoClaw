@@ -9,9 +9,7 @@
 # README.md. Replace the deployment UID, the context, the issuer settings, and
 # the image digests before applying. Set GPU_VLLM_API_KEY and GPU_OLLAMA_API_KEY
 # to the two releases' inference keys, and NEMOCLAW_GATEWAY_TOKEN to a token
-# from your issuer, where you run nemoclaw. OpenClaw sandboxes need prepared
-# PVC subpaths under /sandbox; render-mixed-sandboxes.sh adds them and
-# prepare-openclaw-volumes.sh creates the claims. Download each image's
+# from your issuer, where you run nemoclaw. Download each image's
 # `<image>.metadata.json` from the release, or write it with
 # `cargo images export-metadata`, and set HERMES_IMAGE_METADATA and
 # OPENCLAW_IMAGE_METADATA to their absolute paths; see
@@ -110,8 +108,4 @@ spec:
         tier: isolated
       agent:
         name: assistant
-        # Empty allowlist so Fabric writes tools.deny at start.
-        # pin-openclaw-load.py then sets timeoutSeconds and disables recaps.
-        tools:
-          enabled: []
         inferenceRef: openclaw

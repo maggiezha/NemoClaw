@@ -6,9 +6,6 @@
 # cluster context, and every image digest before apply. Set
 # NEMOCLAW_AGENT_IMAGE_METADATA from `cargo images export-metadata`. Set
 # GPU_OLLAMA_API_KEY from Secret nemoclaw-gpu-ollama-metrics-proxy-inference-api.
-# render-sandboxes.sh mounts prepared PVC subpaths under /sandbox. OpenClaw
-# 2026.11.13 refuses OpenShell's default workspace volume when /sandbox is
-# 0777 without the sticky bit. Run prepare-openclaw-volumes.sh before apply.
 apiVersion: nemoclaw.nvidia.com/v1alpha1
 kind: NemoClawConfig
 metadata:
@@ -29,9 +26,8 @@ spec:
     gpu-ollama:
       provider: openai
       api: openai-completions
-      # render-sandboxes.sh replaces this. ENABLE_ENVOY_LB=0 keeps metrics-proxy
-      # ClusterIP /v1. ENABLE_ENVOY_LB=1 uses Envoy LeastRequest Service DNS /v1
-      # so OpenShell isolated grants match a hostname.
+      # Metrics-proxy Service /v1 when ENABLE_ENVOY_LB=0. NVIDIA v1 uses the
+      # Envoy Service on port 80/v1 when Envoy is installed; see README.md.
       endpoint: http://nemoclaw-gpu-ollama-metrics-proxy.nemoclaw-gpu.svc.cluster.local:8081/v1
       credential: {env: GPU_OLLAMA_API_KEY}
   inferences:
@@ -55,11 +51,6 @@ spec:
         tier: isolated
       agent:
         name: assistant
-        # Empty allowlist so Fabric writes tools.deny at start. Rewriting
-        # tools.deny after the gateway is up changes requester authority.
-        # pin-openclaw-load.py then sets timeoutSeconds and disables recaps.
-        tools:
-          enabled: []
         inferenceRef: chat
     user-0001:
       harness:
@@ -73,6 +64,4 @@ spec:
         tier: isolated
       agent:
         name: assistant
-        tools:
-          enabled: []
         inferenceRef: chat

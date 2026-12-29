@@ -14,6 +14,7 @@ Use the linked configuration's family README and the [shared run procedure](../R
 ## Autoscaling Integration
 
 - [platforms/kubernetes/gpu-autoscaling/README.md](../platforms/kubernetes/gpu-autoscaling/README.md)
+- [platforms/kubernetes/gpu-autoscaling-complete/README.md](../platforms/kubernetes/gpu-autoscaling-complete/README.md)
 
 ## Gateway Authentication and Publication
 

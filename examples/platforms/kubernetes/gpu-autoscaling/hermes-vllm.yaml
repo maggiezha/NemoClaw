@@ -27,9 +27,8 @@ spec:
     gpu-vllm:
       provider: openai
       api: openai-completions
-      # render-sandboxes.sh replaces this. ENABLE_ENVOY_LB=0 keeps metrics-proxy
-      # ClusterIP /v1. ENABLE_ENVOY_LB=1 uses Envoy LeastRequest Service DNS /v1
-      # so OpenShell isolated grants match a hostname.
+      # Metrics-proxy Service /v1 when ENABLE_ENVOY_LB=0. NVIDIA v1 uses the
+      # Envoy Service on port 80/v1 when Envoy is installed; see README.md.
       endpoint: http://nemoclaw-gpu-vllm-metrics-proxy.nemoclaw-gpu.svc.cluster.local:8081/v1
       credential: {env: GPU_VLLM_API_KEY}
   inferences:

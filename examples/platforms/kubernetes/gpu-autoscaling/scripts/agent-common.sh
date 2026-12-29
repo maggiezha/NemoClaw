@@ -35,15 +35,26 @@ agent_common_resolve_state_dir() {
 # ../README.md#6a-openclaw-with-ollama.
 agent_common_print_laptop_client_usage() {
   local script_name="${1:?client script}"
-  local users="${E2E_USERS:-8}"
-  echo "Default - any remote machine: E2E_CLIENT_HOST=dgx-ip E2E_USERS=${users} ./scripts/${script_name}"
-  echo "simpler option - from the same DGX in another terminal: E2E_USERS=${users} ./scripts/${script_name}"
+  local users="${E2E_USERS:-5}"
+  local metric
+  metric="$(agent_common_hpa_metric)"
+  case "${metric}" in
+    *latency*)
+      echo "Default - any remote machine: E2E_CLIENT_HOST=dgx-ip E2E_USERS=${users} ./scripts/${script_name}"
+      echo "simpler option - from the same DGX in another terminal: E2E_USERS=${users} ./scripts/${script_name}"
+      ;;
+    *)
+      echo "Default - any remote machine: E2E_CLIENT_HOST=dgx-ip INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} E2E_USERS=${users} ./scripts/${script_name}"
+      echo "simpler option - from the same DGX in another terminal: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} E2E_USERS=${users} ./scripts/${script_name}"
+      ;;
+  esac
 }
 
-# Same client.sh for both HPA metrics. Stop at 8. One live Fabric invoke
-# per sandbox; E2E_USERS is GPU concurrency. GPU util pins MAX_TOKENS.
-# Latency omits MAX_TOKENS. OpenClaw stays up after stop;
-# uninstall-e2e.sh removes it when the pairing is done.
+# Same client.sh for both HPA metrics. Stop at 8. Latency ignores
+# INFLIGHT and MAX_TOKENS (INFLIGHT=1, 2048 until 6 GPUs, then short
+# prompts). GPU util uses INFLIGHT and MAX_TOKENS (default 4 and 2048)
+# until stop. The DGX path pins MAX_TOKENS. OpenClaw stays up after
+# stop; uninstall-e2e.sh removes it when the pairing is done.
 agent_common_hpa_metric() {
   local metric="${HPA_METRIC:-}"
   if [[ -z "${metric}" ]] && command -v kubectl >/dev/null 2>&1; then
@@ -114,44 +125,82 @@ agent_common_export_client_tokens() {
   export E2E_GPUUTIL_TOKEN_START="${MAX_TOKENS}"
 }
 
-# One live fabric-agent-ctl invoke per sandbox. Overlapping invokes on
-# the same agent return session_recovery_required. Leftover INFLIGHT
-# from the environment does not raise that cap. E2E_USERS is how many
-# sandboxes send in parallel.
+# OpenClaw and Hermes latency use INFLIGHT=1. GPU util uses INFLIGHT on
+# the command. OpenClaw GPU util is 4 when it is omitted; Hermes GPU util
+# is 4 when it is omitted; Deep Agents GPU util is 1 when it is omitted.
+# Deep Agents latency is INFLIGHT=1 MAX_TOKENS=1024 in the code.
 agent_common_export_demo_workload() {
   local agent="${1:-openclaw}"
-  agent_common_validate "${agent}"
   local metric
   metric="$(agent_common_hpa_metric)"
   if [[ -n "${metric}" ]]; then
     export HPA_METRIC="${metric}"
   fi
-  unset INFLIGHT || true
+  case "${HPA_METRIC:-}" in
+    *latency*)
+      case "${agent}" in
+        hermes) INFLIGHT="${E2E_HERMES_LATENCY_INFLIGHT:-1}" ;;
+        deepagents) INFLIGHT="${E2E_DEEPAGENTS_LATENCY_INFLIGHT:-1}" ;;
+        *) INFLIGHT="${E2E_OPENCLAW_LATENCY_INFLIGHT:-1}" ;;
+      esac
+      ;;
+    *)
+      if [[ -z "${INFLIGHT:-}" ]]; then
+        case "${agent}" in
+          openclaw) INFLIGHT=4 ;;
+          deepagents) INFLIGHT=1 ;;
+          hermes) INFLIGHT=4 ;;
+          *) INFLIGHT=4 ;;
+        esac
+      fi
+      ;;
+  esac
+  export INFLIGHT
 }
 
-# Client flag MAX_REPLICAS_HOLD_SEC: seconds to keep sending after Ready
-# hits maxReplicas, then stop new chats. Default 180 (3 minutes) is only
-# for this short demo. You do not need this hold in practice. Override on
-# the client, for example MAX_REPLICAS_HOLD_SEC=60. 0 stops at the first
-# Ready snapshot.
+# Hermes GPU util holds 60s at maxReplicas. Super 6b at 180s kept eight
+# GPUs busy after the chat table already had enough samples. OpenClaw
+# and latency omit the hold (0). Explicit MAX_REPLICAS_HOLD_SEC wins,
+# including 0.
 agent_common_resolve_max_replicas_hold_sec() {
-  printf '%s\n' "${MAX_REPLICAS_HOLD_SEC:-180}"
+  local agent="${1:-openclaw}"
+  local metric
+  metric="$(agent_common_hpa_metric)"
+  if [[ "${MAX_REPLICAS_HOLD_SEC+set}" == "set" ]]; then
+    printf '%s\n' "${MAX_REPLICAS_HOLD_SEC}"
+    return 0
+  fi
+  case "${metric}" in
+    *latency*)
+      printf '%s\n' "0"
+      ;;
+    *)
+      case "${agent}" in
+        hermes) printf '%s\n' "60" ;;
+        *) printf '%s\n' "0" ;;
+      esac
+      ;;
+  esac
 }
 
-# 0 waits until fabric-agent-ctl returns. Super 120B with overlapping
-# queued turns was counted as "timed out after 300s" while the invoke
-# was still running.
+# 0 waits until fabric-agent-ctl returns. Super 120B at INFLIGHT=4 was
+# counted as "timed out after 300s" while the invoke was still running.
 agent_common_export_prompt_timeout() {
   export E2E_PROMPT_TIMEOUT_SEC="${E2E_PROMPT_TIMEOUT_SEC:-0}"
 }
 
-# One live invoke per sandbox. Ignore leftover INFLIGHT and
-# E2E_INFLIGHT_PER_USER so a parent env cannot queue overlapping turns.
+# Concurrent chats per user on the one agent in that sandbox. INFLIGHT is
+# the client flag. It is not selected from the live HPA metric.
 agent_common_export_client_inflight() {
-  unset INFLIGHT || true
-  export E2E_INFLIGHT_START_PER_USER=1
-  export E2E_INFLIGHT_PER_USER=1
-  export E2E_GPUUTIL_INFLIGHT_MAX=1
+  local raw="${INFLIGHT:-${E2E_INFLIGHT_PER_USER:-1}}"
+  [[ "${raw}" =~ ^[1-9][0-9]*$ ]] || {
+    echo "ERROR: INFLIGHT must be a positive integer (got '${raw}')" >&2
+    return 1
+  }
+  export INFLIGHT="${raw}"
+  export E2E_INFLIGHT_START_PER_USER="${raw}"
+  export E2E_INFLIGHT_PER_USER="${raw}"
+  export E2E_GPUUTIL_INFLIGHT_MAX="${raw}"
 }
 
 agent_common_print_load_banner() {
@@ -164,13 +213,17 @@ agent_common_print_load_banner() {
   pairing="$(agent_common_pairing_label "${agent}" "${runtime}")"
   case "${HPA_METRIC:-}" in
     *latency*)
-      echo "${pairing} latency: one invoke per sandbox, MAX_TOKENS=${MAX_TOKENS} until stop at ${hpa_max} replicas."
+      if [[ "${agent}" == "openclaw" ]]; then
+        echo "${pairing} latency: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until 6 replicas, then short prompts, stop at ${hpa_max} replicas."
+      else
+        echo "${pairing} latency: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until stop at ${hpa_max} replicas."
+      fi
       ;;
     *)
-      echo "${pairing} GPU util: one invoke per sandbox, MAX_TOKENS=${MAX_TOKENS} until stop at ${hpa_max} replicas."
+      echo "${pairing} GPU util: INFLIGHT=${INFLIGHT} MAX_TOKENS=${MAX_TOKENS} until stop at ${hpa_max} replicas."
       ;;
   esac
-  echo "Send ceiling: ${duration}s (stops earlier after ${_hold}s at ${hpa_max} Ready)."
+  echo "Send ceiling: ${duration}s (stops earlier when HPA reaches ${hpa_max} replicas)."
   echo "Prints the chat table after HPA is back to 1 replica."
 }
 

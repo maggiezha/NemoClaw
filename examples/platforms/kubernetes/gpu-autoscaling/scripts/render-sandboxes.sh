@@ -4,8 +4,7 @@
 #
 # Expand a two-sandbox pairing YAML to E2E_USERS sandboxes named user-0000
 # … user-NNNN for steps 6a/6b/6c. Points the provider at that pairing's GPU
-# chart Service (metrics-proxy ClusterIP, or Envoy LeastRequest when
-# ENABLE_ENVOY_LB=1). Writes YAML to stdout. Does not apply.
+# chart Service. Writes YAML to stdout. Does not apply.
 
 set -euo pipefail
 
@@ -24,8 +23,6 @@ E2E_USERS is an integer from 1 to 64. Default is the E2E_USERS env var.
 
 The command prints a NemoClawConfig. It does not apply it.
 Replace image digests and metadata.uid before apply.
-ENABLE_ENVOY_LB=1 points inference at Envoy LeastRequest so Ready GPUs
-receive chats. ENABLE_ENVOY_LB=0 uses the metrics-proxy ClusterIP.
 EOF
 }
 
@@ -55,42 +52,7 @@ fi
 
 GPU_NAMESPACE="${GPU_NAMESPACE:-nemoclaw-gpu}"
 
-# shellcheck source=hpa-common.sh
-source "${SCRIPT_DIR}/hpa-common.sh"
-
-case "${PAIRING}" in
-  openclaw-ollama) RELEASE=nemoclaw-gpu-ollama ;;
-  hermes-vllm) RELEASE=nemoclaw-gpu-vllm ;;
-  deepagents-nim) RELEASE=nemoclaw-gpu-nim ;;
-esac
-CHART_NAME=nemoclaw-gpu
-gateway_name="$(RELEASE="${RELEASE}" CHART_NAME="${CHART_NAME}" hpa_common_legacy_metrics_proxy_name)"
-
-# ENABLE_ENVOY_LB=1: Envoy dataplane Service DNS /v1 so OpenShell isolated
-# grants match a hostname. A raw dataplane pod IP produced
-# openclaw_invalid_response and 0% UTIL on every Ready GPU. The HPA Job still
-# uses pod IP:targetPort (hpa_common_openshell_inference_base_url) because
-# ClusterIP hairpin on this DGX can drop that Job's same-node SYNs.
-# ENABLE_ENVOY_LB=0 or unset: metrics-proxy Service DNS (keep-alive can pin
-# OpenClaw users onto the first GPUs).
-case "${ENABLE_ENVOY_LB:-0}" in
-  1)
-    INFERENCE_ENDPOINT="$(
-      hpa_common_envoy_dataplane_base_url "${GPU_NAMESPACE}" "${gateway_name}"
-    )" || exit 1
-    ;;
-  0)
-    INFERENCE_ENDPOINT="$(
-      hpa_common_metrics_proxy_service_base_url "${GPU_NAMESPACE}" "${gateway_name}" 8081
-    )" || exit 1
-    ;;
-  *)
-    echo "ENABLE_ENVOY_LB must be 0 or 1" >&2
-    exit 2
-    ;;
-esac
-
-python3 - "${SOURCE_YAML}" "${USERS}" "${PAIRING}" "${INFERENCE_ENDPOINT}" <<'PY'
+python3 - "${SOURCE_YAML}" "${USERS}" "${PAIRING}" "${GPU_NAMESPACE}" <<'PY'
 import copy
 import os
 import shutil
@@ -103,13 +65,13 @@ import yaml
 source = Path(sys.argv[1])
 users = int(sys.argv[2])
 pairing = sys.argv[3]
-endpoint = sys.argv[4]
-credentials = {
-    "openclaw-ollama": "GPU_OLLAMA_API_KEY",
-    "hermes-vllm": "GPU_VLLM_API_KEY",
-    "deepagents-nim": "GPU_NIM_API_KEY",
+gpu_namespace = sys.argv[4]
+services = {
+    "openclaw-ollama": ("nemoclaw-gpu-ollama", "GPU_OLLAMA_API_KEY"),
+    "hermes-vllm": ("nemoclaw-gpu-vllm", "GPU_VLLM_API_KEY"),
+    "deepagents-nim": ("nemoclaw-gpu-nim", "GPU_NIM_API_KEY"),
 }
-credential = credentials[pairing]
+release, credential = services[pairing]
 doc = yaml.safe_load(source.read_text(encoding="utf-8"))
 sandboxes = doc["spec"]["sandboxes"]
 if not sandboxes:
@@ -119,6 +81,9 @@ expanded = {}
 for index in range(users):
     expanded[f"user-{index:04d}"] = copy.deepcopy(template)
 doc["spec"]["sandboxes"] = expanded
+endpoint = (
+    f"http://{release}-metrics-proxy.{gpu_namespace}.svc.cluster.local:8081/v1"
+)
 for provider in doc["spec"]["inferenceProviders"].values():
     provider["endpoint"] = endpoint
     provider["credential"] = {"env": credential}
@@ -138,52 +103,6 @@ if not context and shutil.which("kubectl"):
         context = ""
 if context:
     k8s["context"] = context
-
-OPENCLAW_KIND = "nvidia.fabric.openclaw"
-SUBPATHS = (
-    ("/sandbox/artifacts", "artifacts"),
-    ("/sandbox/workspace", "workspace"),
-    ("/sandbox/.cache", "cache"),
-)
-
-
-def attach_openclaw_storage(name: str, sandbox: dict) -> bool:
-    if sandbox.get("harness", {}).get("kind") != OPENCLAW_KIND:
-        return False
-    k8s_cfg = sandbox.setdefault("driverConfig", {}).setdefault("kubernetes", {})
-    k8s_cfg["volumes"] = [
-        {
-            "name": "agent-data",
-            "persistent_volume_claim": {
-                "claim_name": f"{name}-data",
-                "read_only": False,
-            },
-        }
-    ]
-    k8s_cfg.setdefault("containers", {}).setdefault("agent", {})["volume_mounts"] = [
-        {
-            "name": "agent-data",
-            "mount_path": mount_path,
-            "sub_path": sub_path,
-            "read_only": False,
-        }
-        for mount_path, sub_path in SUBPATHS
-    ]
-    return True
-
-
-has_openclaw = False
-for name, sandbox in doc["spec"]["sandboxes"].items():
-    if attach_openclaw_storage(name, sandbox):
-        has_openclaw = True
-if has_openclaw:
-    drivers = (
-        doc["spec"]["gateway"]
-        .setdefault("config", {})
-        .setdefault("openshell.drivers.kubernetes", {})
-    )
-    drivers["allow_driver_config"] = True
-
 target_node = (os.environ.get("NEMOCLAW_TARGET_NODE") or "").strip()
 if target_node:
     drivers = (

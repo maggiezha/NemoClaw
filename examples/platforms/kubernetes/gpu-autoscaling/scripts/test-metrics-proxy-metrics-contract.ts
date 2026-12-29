@@ -15,7 +15,6 @@ process.env.LLM_LATENCY_WINDOW_MS = "100";
 
 const metricsPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../files/metrics-proxy-metrics.ts");
 const {
-  beginLlmRequest,
   recordLlmLatency,
   llmMetricsLines,
   setLlmMetricsClockForTests,
@@ -37,25 +36,6 @@ let lines = llmMetricsLines();
 assert.ok(
   !lines.some((entry: string) => entry.startsWith("nemoclaw_llm_latency_avg_milliseconds ")),
   "new replica with no samples must omit the HPA gauge (0 would dilute AverageValue)",
-);
-
-const endInflight = beginLlmRequest();
-nowMs += 4000;
-lines = llmMetricsLines();
-assert.equal(
-  gaugeValue(lines, "nemoclaw_llm_latency_avg_milliseconds"),
-  4000,
-  "an in-flight chat must export elapsed time so latency HPA can keep scaling",
-);
-assert.ok(
-  !lines.some((entry: string) => entry.startsWith("nemoclaw_llm_tokens_per_second ")),
-  "in-flight elapsed must not invent tokens/sec",
-);
-endInflight();
-lines = llmMetricsLines();
-assert.ok(
-  !lines.some((entry: string) => entry.startsWith("nemoclaw_llm_latency_avg_milliseconds ")),
-  "ending an in-flight chat with no samples must omit the gauge again",
 );
 
 recordLlmLatency(5000, true);
@@ -93,28 +73,6 @@ assert.equal(gaugeValue(lines, "nemoclaw_llm_latency_avg_milliseconds"), 2500);
 
 // Cumulative request counters are not cleared by idle expiration.
 assert.match(lines.join("\n"), /nemoclaw_llm_requests_total\{result="success"\} 25/);
-
-resetLlmLatencyWindowForTests();
-nowMs = 2_000_000;
-recordLlmLatency(5000, true);
-const shortInflight = beginLlmRequest();
-nowMs += 10;
-lines = llmMetricsLines();
-assert.equal(
-  gaugeValue(lines, "nemoclaw_llm_latency_avg_milliseconds"),
-  5000,
-  "a short in-flight chat must not pull a completed average below target",
-);
-shortInflight();
-const longInflight = beginLlmRequest();
-nowMs += 8000;
-lines = llmMetricsLines();
-assert.equal(
-  gaugeValue(lines, "nemoclaw_llm_latency_avg_milliseconds"),
-  8000,
-  "a long in-flight chat must raise latency so HPA can add replicas",
-);
-longInflight();
 
 setLlmMetricsClockForTests(null);
 console.log("OK: rolling LLM latency_avg gauge windows recent samples and idle-expires");

@@ -37,68 +37,7 @@ ready="$(hpa_common_replicas_ready_message ns hpa 1 0)"
 ready="$(hpa_common_replicas_ready_message ns hpa 1 1)"
 [[ "${ready}" == *"1 current / 1 desired"* ]]
 
-climb="$(hpa_common_dcgm_metrics_query 90 1)"
-drain="$(hpa_common_dcgm_metrics_query 15 0)"
-[[ "${climb}" == *"[90s]"* && "${climb}" == *"clamp_min("* && "${climb}" == *"50"* ]] \
-  || { echo "ERROR: climb GPU-util query must floor idle pods at 50% over 90s so HPA does not treat them as missing: ${climb}" >&2; exit 1; }
-[[ "${climb}" != *"> 0"* ]] \
-  || { echo "ERROR: climb GPU-util query must not drop 0% series (HPA treats missing pods as 0% and will not scale up): ${climb}" >&2; exit 1; }
-[[ "${drain}" == *"[15s]"* && "${drain}" != *"clamp_min("* && "${drain}" != *"> 0"* ]] \
-  || { echo "ERROR: drain GPU-util query must include 0% over 15s: ${drain}" >&2; exit 1; }
-adapter="${SCRIPT_DIR}/../monitoring/prometheus-adapter-gpu-values.yaml"
-grep -q 'clamp_min(max_over_time(<<.Series>>{<<.LabelMatchers>>}\[90s\]), 50)' "${adapter}" \
-  || { echo "ERROR: prometheus-adapter GPU-util climb query must floor idle pods at 50%" >&2; exit 1; }
-
-fake_bin="$(mktemp -d)"
-cat >"${fake_bin}/kubectl" <<'EOF'
-#!/bin/sh
-cat <<'JSON'
-{"items":[
-  {"metadata":{"name":"openclaw-ollama-abc123"},"status":{"phase":"Running"}},
-  {"metadata":{"name":"openclaw-ollama-old","deletionTimestamp":"2026-12-25T00:00:00Z"},"status":{"phase":"Running"}}
-]}
-JSON
-EOF
-chmod +x "${fake_bin}/kubectl"
-PATH="${fake_bin}:${PATH}"
-got="$(hpa_common_count_live_gpu_pods nemoclaw-gpu openclaw-ollama)"
-[[ "${got}" == "1" ]] || {
-  echo "ERROR: live GPU pod count must be 1 (got ${got}); Terminating pods do not count" >&2
-  exit 1
-}
-rm -rf "${fake_bin}"
-
 echo "OK: idle HPA 1/0 is a ready baseline; leftover 5/6 is not"
-
-fake_idle="$(mktemp -d)"
-cat >"${fake_idle}/kubectl" <<'EOF'
-#!/bin/sh
-if printf '%s' "$*" | grep -q jsonpath; then
-  printf '%s' 1
-  exit 0
-fi
-if printf '%s' "$*" | grep -q 'get pods'; then
-  cat <<'JSON'
-{"items":[{"metadata":{"name":"openclaw-ollama-abc123"},"status":{"phase":"Running"}}]}
-JSON
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-EOF
-chmod +x "${fake_idle}/kubectl"
-PATH="${fake_idle}:${PATH}"
-export E2E_CLIENT_QUIET_HPA=1
-start="${SECONDS}"
-hpa_common_wait_idle_gpu_pods nemoclaw-gpu openclaw-ollama 8 2
-elapsed=$((SECONDS - start))
-unset E2E_CLIENT_QUIET_HPA
-rm -rf "${fake_idle}"
-if (( elapsed < 2 )); then
-  echo "ERROR: idle wait must stay at 1 GPU pod for a few minutes before switching metric (got ${elapsed}s with stable_sec=2)" >&2
-  exit 1
-fi
-echo "OK: idle wait holds 1 GPU pod for the requested stable window"
 
 # Helm 3 must not receive --force-conflicts. The version check has to succeed
 # before a caller deletes the HPA.

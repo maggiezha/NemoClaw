@@ -23,7 +23,6 @@ const LLM_LATENCY_WINDOW_MS =
 type HpaSample = { atMs: number; durationMs: number; completionTokens: number };
 
 let hpaSamples: HpaSample[] = [];
-let inflightStartedAtMs: number[] = [];
 let llmDurationSumSec = 0;
 let llmDurationCount = 0;
 let llmRequestsOk = 0;
@@ -57,15 +56,6 @@ function pruneHpaSamples(nowMs = nowMsProvider()) {
   }
 }
 
-export function beginLlmRequest() {
-  const startedAtMs = nowMsProvider();
-  inflightStartedAtMs.push(startedAtMs);
-  return () => {
-    const index = inflightStartedAtMs.indexOf(startedAtMs);
-    if (index >= 0) inflightStartedAtMs.splice(index, 1);
-  };
-}
-
 export function recordLlmLatency(durationMs, ok, completionTokens = 0) {
   // Normalize once so the HPA average and the cumulative counters/histogram
   // below always agree on the same finite, non-negative value.
@@ -90,21 +80,11 @@ export function recordLlmLatency(durationMs, ok, completionTokens = 0) {
   }
 }
 
-function inflightElapsedMs(nowMs = nowMsProvider()) {
-  return inflightStartedAtMs.map((startedAtMs) => Math.max(0, nowMs - startedAtMs));
-}
-
 function llmLatencyAvgMs() {
   pruneHpaSamples();
-  const completedAvg = hpaSamples.length
-    ? hpaSamples.reduce((total, sample) => total + sample.durationMs, 0) / hpaSamples.length
-    : null;
-  const inflight = inflightElapsedMs();
-  const inflightMax = inflight.length ? Math.max(...inflight) : null;
-  if (completedAvg == null && inflightMax == null) {
-    return llmEverSampled ? 0 : null;
-  }
-  return Math.max(completedAvg ?? 0, inflightMax ?? 0);
+  if (!hpaSamples.length) return 0;
+  const sum = hpaSamples.reduce((total, sample) => total + sample.durationMs, 0);
+  return sum / hpaSamples.length;
 }
 
 function llmTokensPerSecond() {
@@ -200,24 +180,19 @@ export function llmMetricsLines() {
     `nemoclaw_llm_request_duration_seconds_sum ${llmDurationSumSec}`,
     `nemoclaw_llm_request_duration_seconds_count ${llmDurationCount}`,
   );
-  // New GPU replicas have no completed samples yet. Exporting 0 dilutes Pods
-  // AverageValue and stalls latency HPA. Omit the gauge until a chat is in
-  // flight or has completed. In-flight elapsed time counts so a slow first
-  // NIM/vLLM request can keep scaling toward maxReplicas. After idle-expire,
-  // export 0 so scale-down can proceed.
-  if (avg != null) {
+  // New GPU replicas have no samples yet. Exporting 0 here dilutes Pods
+  // AverageValue and stalls latency HPA around 4–5 GPUs. Omit the gauge until
+  // this replica has served a chat. After idle-expire, still export 0 so
+  // scale-down can proceed.
+  if (llmEverSampled) {
     lines.push(
       "# HELP nemoclaw_llm_latency_avg_milliseconds Average LLM latency of samples in the recent window",
       "# TYPE nemoclaw_llm_latency_avg_milliseconds gauge",
       `nemoclaw_llm_latency_avg_milliseconds ${Math.round(avg)}`,
+      "# HELP nemoclaw_llm_tokens_per_second Completed completion tokens per second in the recent window (display only; not an HPA metric)",
+      "# TYPE nemoclaw_llm_tokens_per_second gauge",
+      `nemoclaw_llm_tokens_per_second ${Math.round(llmTokensPerSecond())}`,
     );
-    if (llmEverSampled) {
-      lines.push(
-        "# HELP nemoclaw_llm_tokens_per_second Completed completion tokens per second in the recent window (display only; not an HPA metric)",
-        "# TYPE nemoclaw_llm_tokens_per_second gauge",
-        `nemoclaw_llm_tokens_per_second ${Math.round(llmTokensPerSecond())}`,
-      );
-    }
   }
   return lines;
 }
@@ -230,6 +205,5 @@ export function setLlmMetricsClockForTests(clockFn) {
 /** Test-only: clear HPA latency average (does not reset cumulative counters). */
 export function resetLlmLatencyWindowForTests() {
   clearHpaLatencyAvg();
-  inflightStartedAtMs = [];
   llmEverSampled = false;
 }

@@ -31,21 +31,6 @@ case "${METRIC}" in
     ;;
 esac
 
-hpa="$(RELEASE="${RELEASE}" CHART_NAME=nemoclaw-gpu hpa_common_metrics_proxy_deployment)"
-# Drain leftover climb (50% floor) and resume scale-down so idle is 1 pod
-# before the metric switch. Hold 1 replica a few minutes so get-hpa idle
-# is not a 2-pod snapshot.
-hpa_common_resume_hpa_scale_down "${NAMESPACE}" "${hpa}" \
-  || echo "WARNING: could not resume HPA scale-down before idle wait" >&2
-hpa_common_set_dcgm_peak_window 15 0 \
-  || echo "WARNING: could not set DCGM drain query before idle wait" >&2
-idle_wait="${IDLE_POD_WAIT_SEC:-600}"
-idle_hold="${IDLE_POD_STABLE_SEC:-180}"
-if ! hpa_common_wait_idle_gpu_pods "${NAMESPACE}" "${hpa}" "${idle_wait}" "${idle_hold}"; then
-  echo "ERROR: ${NAMESPACE}/${hpa} did not stay at 1 live GPU pod before switching metric" >&2
-  exit 1
-fi
-
 helm_args=(
   upgrade "${RELEASE}" "${CHART_DIR}"
   --namespace "${NAMESPACE}"
@@ -58,10 +43,7 @@ helm_args=(
 # Helm 4 needs --force-conflicts after kubectl patched the HPA. Helm 3 rejects it.
 hpa_common_append_helm_force_conflicts helm_args || exit 1
 helm "${helm_args[@]}" >/dev/null
-if ! hpa_common_wait_idle_gpu_pods "${NAMESPACE}" "${hpa}" "${idle_wait}" "${idle_hold}"; then
-  echo "ERROR: ${NAMESPACE}/${hpa} did not stay at 1 live GPU pod after switching metric" >&2
-  exit 1
-fi
 
+hpa="$(RELEASE="${RELEASE}" CHART_NAME=nemoclaw-gpu hpa_common_metrics_proxy_deployment)"
 echo "HPA ${NAMESPACE}/${hpa} metric: $(kubectl get hpa "${hpa}" -n "${NAMESPACE}" \
   -o jsonpath='{.spec.metrics[0].pods.metric.name} target={.spec.metrics[0].pods.target.averageValue}')"

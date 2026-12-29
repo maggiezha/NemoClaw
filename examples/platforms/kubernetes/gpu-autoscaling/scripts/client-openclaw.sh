@@ -6,7 +6,7 @@
 # bypass as client-hermes.sh. Defaults point at the OpenClaw deployment, which
 # uses its own namespace and state directory so the Hermes deployment stays up.
 #
-#   E2E_USERS=8 ./scripts/client-openclaw.sh
+#   E2E_USERS=10 ./scripts/client-openclaw.sh
 #
 # Env: NEMOCLAW_V1_STATE_DIR (default .local/gpu-autoscaling-openclaw),
 # V1_NAMESPACE (default nemoclaw-v1-gpu-autoscaling-openclaw), E2E_OUTPUT_DIR.
@@ -15,7 +15,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export V1_AGENT_KIND=openclaw
-export E2E_USERS="${E2E_USERS:-8}"
 export NEMOCLAW_V1_STATE_DIR="${NEMOCLAW_V1_STATE_DIR:-${SCRIPT_DIR}/../.local/gpu-autoscaling-openclaw}"
 export V1_NAMESPACE="${V1_NAMESPACE:-nemoclaw-v1-gpu-autoscaling-openclaw}"
 # YAML harness runtime.timeout_seconds is 300. client-hermes.sh defaults to

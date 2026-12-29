@@ -25,7 +25,6 @@ import csv
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -126,27 +125,6 @@ async def _stagger_user_start(user_id: int, stop_event: asyncio.Event) -> None:
         return
 
 
-def _hpa_metric() -> str:
-    return (os.environ.get("HPA_METRIC") or "").strip()
-
-
-def _hpa_common(command: str) -> None:
-    script = shlex.quote(str(_SCRIPT_DIR / "hpa-common.sh"))
-    subprocess.run(["bash", "-c", f"source {script} && {command}"], check=False)
-
-
-def set_dcgm_peak_window(secs: int, omit_zeros: bool) -> None:
-    omit = "1" if omit_zeros else "0"
-    _hpa_common(f"hpa_common_set_dcgm_peak_window {int(secs)} {omit}")
-
-
-def wait_idle_gpu_pods(namespace: str, name: str, timeout_sec: int = 300) -> None:
-    _hpa_common(
-        "hpa_common_wait_idle_gpu_pods "
-        f"{shlex.quote(namespace)} {shlex.quote(name)} {int(timeout_sec)}"
-    )
-
-
 def read_hpa(namespace: str, name: str) -> tuple[int, int]:
     try:
         raw = subprocess.check_output(
@@ -236,11 +214,12 @@ def hpa_should_stop_new_chats(
     return ready >= hpa_stop_new_chats_at(target)
 
 
-def hpa_hold_load_message(target: int, hold_sec: float = 0.0) -> str:
+def hpa_hold_load_message(target: int) -> str:
     n = hpa_stop_new_chats_at(target)
     noun = "replica" if n == 1 else "replicas"
-    wait = int(hold_sec) if hold_sec > 0 else 0
-    return f"[load] {n} {noun} Ready — hold {wait}s then stop new chats"
+    return (
+        f"[load] {n} {noun} Ready — keep sending; already-sent chats keep running"
+    )
 
 
 def should_stop_after_hold(
@@ -249,43 +228,12 @@ def should_stop_after_hold(
     at_max_since: float | None,
     now: float,
 ) -> tuple[bool, float | None]:
-    """After Ready hits the target, wait hold_sec from the client, then stop.
-
-    The demo default is 180s (3 minutes). That hold is only for this short
-    demo. You do not need it in practice.
-    """
+    """After HPA hits 8, wait hold_sec before ending chats."""
     if not at_target:
         return False, None
     since = now if at_max_since is None else at_max_since
     wait = hold_sec if hold_sec > 0 else 0.0
     return (now - since) >= wait, since
-
-
-def hpa_poll_tick(
-    current: int,
-    desired: int,
-    ready: int,
-    target: int,
-    hold_sec: float,
-    at_max_since: float | None,
-    now: float,
-    hold_announced: bool,
-) -> tuple[bool, float | None, bool, list[str]]:
-    """One HPA poll: hold load at Ready, then stop new chats after hold_sec.
-
-    Returns (stop_load, at_max_since, hold_announced, messages).
-    """
-    messages: list[str] = []
-    at_hold = hpa_should_stop_new_chats(current, desired, target, ready)
-    if at_hold and not hold_announced:
-        hold_announced = True
-        messages.append(hpa_hold_load_message(target, hold_sec))
-    stop, at_max_since = should_stop_after_hold(at_hold, hold_sec, at_max_since, now)
-    if stop:
-        wait = int(hold_sec) if hold_sec > 0 else 0
-        n = hpa_stop_new_chats_at(target)
-        messages.append(f"[load] held {n} Ready for {wait}s; stopping new chats")
-    return stop, at_max_since, hold_announced, messages
 
 
 SANDBOX_NS = os.environ.get("V1_NAMESPACE", "nemoclaw-v1-gpu-autoscaling")
@@ -316,13 +264,12 @@ def pairing_label(kind: str | None = None, runtime: str | None = None) -> str:
     return f"{agent} + {gpu}"
 
 
-def print_load_header(users: int, inflight_start: int = 1, inflight_per_user: int = 1) -> None:
-    del inflight_start, inflight_per_user
+def print_load_header(users: int, inflight_start: int, inflight_per_user: int) -> None:
     print("=" * 70)
     print(f"  {pairing_label()}")
     print(f"  {users} end users → {users} agents (1:1)")
     print("  Each user sends chats to that user's sandbox.")
-    print("  One live invoke per sandbox; more sandboxes add GPU concurrency.")
+    print(f"  Concurrent chats per user: {inflight_start}→{inflight_per_user}")
     print("=" * 70)
 
 
@@ -341,10 +288,9 @@ def estimate_tokens(text: str) -> int:
 def print_chat_table(
     results: list[dict[str, object]],
     duration_sec: int,
-    inflight_start: int = 1,
-    inflight_per_user: int = 1,
+    inflight_start: int,
+    inflight_per_user: int,
 ) -> None:
-    del inflight_start, inflight_per_user
     rows: list[tuple[int, int, int, int]] = []
     for item in results:
         user_id = int(item.get("user_id") or 0)
@@ -357,7 +303,7 @@ def print_chat_table(
     err_note = "every sandbox returned replies with err=0" if all_err_zero else "per-user chat counts"
     del duration_sec
     print(
-        f"After HPA scaled up and back to 1 (one live invoke per sandbox). {err_note}."
+        f"After HPA scaled up and back to 1 ({inflight_start}→{inflight_per_user} inflight per user). {err_note}."
     )
     print("est. tokens ≈ reply length / 4 (not the runtime usage count).")
     print("")
@@ -462,74 +408,8 @@ def invoke_error_detail(reply: dict[str, object]) -> str:
     return " ".join(parts)
 
 
-def session_recovery_required(detail: str) -> bool:
-    """True when Fabric refuses --input until acknowledge_recovery."""
-    return "session_recovery_required" in detail
-
-
-def empty_agent_response(detail: str) -> bool:
-    """True when Fabric succeeded but returned no usable reply text."""
-    return detail == "empty or incomplete agent response"
-
-
-def openclaw_invalid_response(detail: str) -> bool:
-    """True when Fabric could not parse the OpenClaw Gateway stream."""
-    return "openclaw_invalid_response" in detail
-
-
-def runtime_unavailable(detail: str) -> bool:
-    """True when Fabric has no live runtime for this sandbox."""
-    return "runtime_unavailable" in detail
-
-
-def _agent_kind() -> str:
-    return (os.environ.get("V1_AGENT_KIND") or "hermes").strip().lower()
-
-
-_FABRIC_START_CONFIGS: dict[str, str] | None = None
-
-
-def fabric_start_config(sandbox: str) -> str:
-    """Fabric --config JSON for this sandbox from the apply state directory."""
-    if _FABRIC_START_CONFIGS is not None:
-        return _FABRIC_START_CONFIGS.get(sandbox) or ""
-    state_dir = os.environ.get("NEMOCLAW_V1_STATE_DIR")
-    if not state_dir:
-        return ""
-    state_path = Path(state_dir) / "terraform.tfstate"
-    if not state_path.is_file():
-        return ""
-    user = sandbox.rsplit("--", 1)[-1]
-    data = json.loads(state_path.read_text())
-    for res in data.get("resources", []):
-        if res.get("type") != "terraform_data" or res.get("name") != f"agent_{user}":
-            continue
-        for inst in res.get("instances") or []:
-            value = ((inst.get("attributes") or {}).get("input") or {}).get("value")
-            if isinstance(value, str) and value.strip():
-                return value
-    return ""
-
-
-_SANDBOX_INVOKE_LOCKS: dict[str, asyncio.Lock] = {}
-
-
-def _sandbox_invoke_lock(sandbox: str) -> asyncio.Lock:
-    lock = _SANDBOX_INVOKE_LOCKS.get(sandbox)
-    if lock is None:
-        lock = asyncio.Lock()
-        _SANDBOX_INVOKE_LOCKS[sandbox] = lock
-    return lock
-
-
-async def fabric_invoke(
-    sandbox: str,
-    prompt: str,
-    timeout_sec: int,
-    *,
-    acknowledge_recovery: bool = False,
-) -> tuple[bool, str]:
-    """One fabric-agent-ctl invoke. Recovery uses --request with acknowledge_recovery."""
+async def send_user_query(sandbox: str, prompt: str, timeout_sec: int) -> tuple[bool, str]:
+    """One end-user turn: prompt goes to the sandbox Hermes agent through Fabric."""
     kubectl = shutil.which("kubectl")
     if not kubectl:
         return False, "kubectl is not on PATH"
@@ -537,20 +417,15 @@ async def fabric_invoke(
     if not runtime_id:
         return False, f"no Fabric runtime id for {sandbox} in the state directory"
     agent = os.environ.get("V1_AGENT_NAME", "assistant")
-    if acknowledge_recovery:
-        mode_flag = "--request"
-        payload = json.dumps({"input": prompt, "acknowledge_recovery": True}).encode()
-    else:
-        mode_flag = "--input"
-        payload = json.dumps(prompt).encode()
     proc = await asyncio.create_subprocess_exec(
         kubectl, "exec", "-i", "-n", SANDBOX_NS, sandbox, "-c", "agent", "--",
         "/opt/fabric/bin/fabric-agent-ctl", "invoke",
-        "--agent", agent, "--runtime-id", runtime_id, mode_flag, "-",
+        "--agent", agent, "--runtime-id", runtime_id, "--input", "-",
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    payload = json.dumps(prompt).encode()
     try:
         if timeout_sec <= 0:
             stdout_b, stderr_b = await proc.communicate(payload)
@@ -583,160 +458,6 @@ async def fabric_invoke(
     return True, text
 
 
-async def fabric_start(sandbox: str, timeout_sec: int) -> tuple[bool, str]:
-    """Start a Fabric runtime and record its id. OpenClaw recovery only."""
-    kubectl = shutil.which("kubectl")
-    if not kubectl:
-        return False, "kubectl is not on PATH"
-    config = fabric_start_config(sandbox)
-    if not config:
-        return False, f"no Fabric start config for {sandbox} in the state directory"
-    agent = os.environ.get("V1_AGENT_NAME", "assistant")
-    proc = await asyncio.create_subprocess_exec(
-        kubectl, "exec", "-i", "-n", SANDBOX_NS, sandbox, "-c", "agent", "--",
-        "/opt/fabric/bin/fabric-agent-ctl", "start",
-        "--agent", agent, "--config", "-",
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    payload = config.encode()
-    try:
-        if timeout_sec <= 0:
-            stdout_b, stderr_b = await proc.communicate(payload)
-        else:
-            stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(payload), timeout=timeout_sec
-            )
-    except asyncio.TimeoutError:
-        await terminate_proc(proc)
-        return False, f"fabric-agent-ctl start timed out after {timeout_sec}s"
-    except asyncio.CancelledError:
-        await terminate_proc(proc)
-        raise
-    stdout = stdout_b.decode("utf-8", errors="replace").strip()
-    stderr = stderr_b.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0 and not stdout:
-        return False, stderr or f"start exit {proc.returncode}"
-    try:
-        reply = json.loads(stdout)
-    except json.JSONDecodeError:
-        return False, f"unparseable fabric-agent-ctl start output: {stdout[:200]}"
-    if reply.get("status") != "succeeded":
-        return False, invoke_error_detail(reply) if isinstance(reply, dict) else stdout[:200]
-    result = reply.get("result") if isinstance(reply.get("result"), dict) else {}
-    runtime_id = result.get("runtime_id")
-    if not isinstance(runtime_id, str) or not runtime_id.strip():
-        return False, f"fabric-agent-ctl start omitted runtime_id: {stdout[:200]}"
-    runtime_ids()[sandbox] = runtime_id.strip()
-    return True, runtime_id.strip()
-
-
-async def fabric_stop(sandbox: str, timeout_sec: int) -> None:
-    """Stop the recorded Fabric runtime so a later start can take keep_state."""
-    kubectl = shutil.which("kubectl")
-    runtime_id = runtime_ids().get(sandbox)
-    if not kubectl or not runtime_id:
-        return
-    agent = os.environ.get("V1_AGENT_NAME", "assistant")
-    proc = await asyncio.create_subprocess_exec(
-        kubectl, "exec", "-i", "-n", SANDBOX_NS, sandbox, "-c", "agent", "--",
-        "/opt/fabric/bin/fabric-agent-ctl", "stop",
-        "--agent", agent, "--runtime-id", runtime_id,
-        stdin=asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
-    try:
-        if timeout_sec <= 0:
-            await proc.communicate(b"")
-        else:
-            await asyncio.wait_for(proc.communicate(b""), timeout=timeout_sec)
-    except asyncio.TimeoutError:
-        await terminate_proc(proc)
-    except asyncio.CancelledError:
-        await terminate_proc(proc)
-        raise
-
-
-SESSION_RECOVERY_ATTEMPTS = 4
-
-
-async def _acknowledge_session_recovery(
-    sandbox: str, prompt: str, timeout_sec: int
-) -> tuple[bool, str]:
-    last_detail = ""
-    for _ in range(SESSION_RECOVERY_ATTEMPTS):
-        acked, ack_detail = await fabric_invoke(
-            sandbox, "Continue.", timeout_sec, acknowledge_recovery=True
-        )
-        last_detail = ack_detail
-        if not acked and session_recovery_required(ack_detail):
-            continue
-        if not acked:
-            return False, ack_detail
-        success, detail = await fabric_invoke(sandbox, prompt, timeout_sec)
-        if success:
-            return True, detail
-        last_detail = detail
-        if session_recovery_required(detail):
-            continue
-        if empty_agent_response(detail):
-            return await fabric_invoke(sandbox, prompt, timeout_sec)
-        return False, detail
-    return False, last_detail
-
-
-async def _recover_openclaw_runtime(
-    sandbox: str, prompt: str, timeout_sec: int
-) -> tuple[bool, str]:
-    await fabric_stop(sandbox, timeout_sec)
-    started, _start_detail = await fabric_start(sandbox, timeout_sec)
-    if not started:
-        return await fabric_invoke(sandbox, prompt, timeout_sec)
-    return await fabric_invoke(sandbox, prompt, timeout_sec)
-
-
-async def send_user_query(sandbox: str, prompt: str, timeout_sec: int) -> tuple[bool, str]:
-    """One end-user turn: prompt goes to the sandbox Hermes agent through Fabric.
-
-    Hermes keeps one native conversation. Overlapping invokes on the same
-    sandbox leave a turn unfinished and then return session_recovery_required.
-    Run one invoke at a time per sandbox so each chat finishes. Distinct
-    sandboxes may overlap.
-
-    If Fabric still returns session_recovery_required, acknowledge recovery with
-    --request {"input": "Continue.", "acknowledge_recovery": true}, then send
-    the original prompt on --input. Keep acknowledging while Fabric still
-    returns session_recovery_required so that turn completes instead of
-    counting as an error. If Fabric succeeds with an empty or incomplete
-    reply, retry the original prompt once with --input.
-
-    OpenClaw 6a: a truncated Gateway stream is openclaw_invalid_response, then
-    Fabric stops the runtime. Retry the prompt once. If the runtime is gone,
-    start a new one from the apply state directory and send the prompt again.
-    """
-    async with _sandbox_invoke_lock(sandbox):
-        success, detail = await fabric_invoke(sandbox, prompt, timeout_sec)
-        if success:
-            return True, detail
-        if session_recovery_required(detail):
-            return await _acknowledge_session_recovery(sandbox, prompt, timeout_sec)
-        if empty_agent_response(detail):
-            return await fabric_invoke(sandbox, prompt, timeout_sec)
-        if _agent_kind() != "openclaw":
-            return False, detail
-        if openclaw_invalid_response(detail):
-            success, detail = await fabric_invoke(sandbox, prompt, timeout_sec)
-            if success:
-                return True, detail
-            if session_recovery_required(detail):
-                return await _acknowledge_session_recovery(sandbox, prompt, timeout_sec)
-        if runtime_unavailable(detail):
-            return await _recover_openclaw_runtime(sandbox, prompt, timeout_sec)
-        return False, detail
-
-
 async def simulate_user(
     user_id: int,
     prefix: str,
@@ -747,7 +468,10 @@ async def simulate_user(
     stop_event: asyncio.Event,
     log_path: Path,
 ) -> dict[str, object]:
-    """Queue up to `inflight` chats per user. One live invoke per sandbox."""
+    """One hermes -z process per inflight slot.
+
+    Inflight 2+ OOMed a CPU node. Default is one hermes -z per sandbox.
+    """
     await _stagger_user_start(user_id, stop_event)
     if stop_event.is_set():
         return {"user_id": user_id, "sandbox": sandbox_name(prefix, user_id), "ok": 0, "err": 0, "chats_ok": 0, "chats_err": 0}
@@ -856,15 +580,15 @@ async def run_test(args: argparse.Namespace) -> int:
     except ValueError:
         pinned_tokens = 64
     print(
-        f"[load] max_tokens={pinned_tokens} one invoke per sandbox",
+        f"[load] max_tokens={pinned_tokens} inflight={args.inflight_per_user}",
         flush=True,
     )
 
     async def poll_hpa() -> None:
         nonlocal max_replicas, reached_target
+        at_max_since: float | None = None
         hold_announced = False
         waiting_announced = False
-        at_max_since: float | None = None
         while not stop_load.is_set():
             current, desired = await asyncio.to_thread(read_hpa, args.hpa_namespace, args.hpa_name)
             ready = await asyncio.to_thread(
@@ -891,21 +615,19 @@ async def run_test(args: argparse.Namespace) -> int:
                     "keep sending until the new replica is Ready",
                     flush=True,
                 )
-            stop_now, at_max_since, hold_announced, messages = hpa_poll_tick(
-                current,
-                desired,
-                ready,
-                args.target_pods,
-                args.hold_sec,
-                at_max_since,
-                time.monotonic(),
-                hold_announced,
+            at_stop = hpa_should_stop_new_chats(current, desired, args.target_pods, ready)
+            stop_now, at_max_since = should_stop_after_hold(
+                at_stop, args.hold_sec, at_max_since, time.monotonic()
             )
-            for line in messages:
-                print(line, flush=True)
             if stop_now:
                 stop_load.set()
-                break
+                print(
+                    "[load] hold finished — stop new chats; already-sent chats keep running",
+                    flush=True,
+                )
+            elif at_stop and not hold_announced:
+                hold_announced = True
+                print(hpa_hold_load_message(args.target_pods), flush=True)
             try:
                 await asyncio.wait_for(stop_load.wait(), timeout=args.hpa_poll_sec)
             except asyncio.TimeoutError:
@@ -957,14 +679,6 @@ async def run_test(args: argparse.Namespace) -> int:
         stop_load.set()
         print("[load] already-sent chats finished", flush=True)
         stop_sandbox_chats(args.prefix, args.users)
-        if _hpa_metric() != "latency_avg":
-            print("[load] resume HPA scale-down; DCGM adapter 15s including 0%", flush=True)
-            await asyncio.to_thread(
-                _hpa_common,
-                "hpa_common_resume_hpa_scale_down "
-                f"{shlex.quote(args.hpa_namespace)} {shlex.quote(args.hpa_name)}",
-            )
-            await asyncio.to_thread(set_dcgm_peak_window, 15, False)
     normalized: list[dict[str, object]] = []
     for item in results:
         if isinstance(item, dict):
@@ -988,10 +702,6 @@ async def run_test(args: argparse.Namespace) -> int:
             scale_down_ok = True
             break
         await asyncio.sleep(15)
-
-    await asyncio.to_thread(wait_idle_gpu_pods, args.hpa_namespace, args.hpa_name, 300)
-    if _hpa_metric() != "latency_avg":
-        await asyncio.to_thread(set_dcgm_peak_window, 90, True)
 
     csv_path = output_dir / f"hpa_{args.users}users.csv"
     with csv_path.open("w", newline="") as handle:
@@ -1068,15 +778,7 @@ def main() -> int:
         help="Bootstrap concurrent chats per user before ramping",
     )
     parser.add_argument("--target-pods", type=int, default=int(os.environ.get("TARGET_PODS", "8")))
-    parser.add_argument(
-        "--hold-sec",
-        type=float,
-        default=float(os.environ.get("MAX_REPLICAS_HOLD_SEC", "0")),
-        help=(
-            "Seconds to keep sending after Ready hits --target-pods, then stop "
-            "new chats. Set from the client as MAX_REPLICAS_HOLD_SEC."
-        ),
-    )
+    parser.add_argument("--hold-sec", type=float, default=float(os.environ.get("MAX_REPLICAS_HOLD_SEC", "0")))
     parser.add_argument("--hpa-namespace", default=os.environ.get("NAMESPACE", "nemoclaw-gpu"))
     parser.add_argument("--hpa-name", default=os.environ.get("HPA_NAME", "nemoclaw-gpu-metrics-proxy"))
     parser.add_argument("--hpa-poll-sec", type=float, default=float(os.environ.get("SCALE_UP_POLL_SEC", "2")))

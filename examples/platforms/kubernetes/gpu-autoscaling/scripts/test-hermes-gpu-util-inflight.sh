@@ -2,11 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
-# Fabric keeps one native conversation per sandbox. Overlapping invokes
-# return session_recovery_required, so the load client always uses one
-# live invoke per sandbox. E2E_USERS is GPU concurrency, not INFLIGHT.
-# Every pairing holds 180s at maxReplicas so the peak get-hpa dump is 3
-# minutes after Ready hits the ceiling.
+# 6b Super 120B completed about 54 chats at INFLIGHT=2 with a 180s hold.
+# GPU-util Hermes doubles that concurrency to 4 and holds max replicas 60s.
 
 set -euo pipefail
 
@@ -19,32 +16,26 @@ fail() {
   exit 1
 }
 
-assert_one_live_invoke() {
-  local agent="${1:?agent}"
-  agent_common_export_demo_workload "${agent}"
-  agent_common_export_client_inflight
-  [[ "${E2E_INFLIGHT_PER_USER}" == "1" ]] \
-    || fail "${agent}: live invoke per sandbox must be 1; got ${E2E_INFLIGHT_PER_USER}"
-  [[ "${E2E_INFLIGHT_START_PER_USER}" == "1" ]] \
-    || fail "${agent}: invoke start cap must be 1; got ${E2E_INFLIGHT_START_PER_USER}"
-}
+unset INFLIGHT || true
+HPA_METRIC=gpu_utilization agent_common_export_demo_workload hermes
+[[ "${INFLIGHT}" == "4" ]] \
+  || fail "Hermes GPU util default INFLIGHT must be 4; got ${INFLIGHT}"
 
 unset INFLIGHT || true
-HPA_METRIC=gpu_utilization assert_one_live_invoke hermes
-
 INFLIGHT=2
-HPA_METRIC=gpu_utilization assert_one_live_invoke hermes
+HPA_METRIC=gpu_utilization agent_common_export_demo_workload hermes
+[[ "${INFLIGHT}" == "2" ]] \
+  || fail "explicit INFLIGHT=2 must win; got ${INFLIGHT}"
 
 unset INFLIGHT || true
-HPA_METRIC=gpu_utilization assert_one_live_invoke openclaw
-
-INFLIGHT=4
-HPA_METRIC=gpu_utilization assert_one_live_invoke openclaw
+HPA_METRIC=gpu_utilization agent_common_export_demo_workload openclaw
+[[ "${INFLIGHT}" == "4" ]] \
+  || fail "OpenClaw GPU util default stays 4; got ${INFLIGHT}"
 
 unset MAX_REPLICAS_HOLD_SEC || true
 got="$(HPA_METRIC=gpu_utilization agent_common_resolve_max_replicas_hold_sec hermes)"
-[[ "${got}" == "180" ]] \
-  || fail "Hermes GPU util default MAX_REPLICAS_HOLD_SEC must be 180; got ${got}"
+[[ "${got}" == "60" ]] \
+  || fail "Hermes GPU util default MAX_REPLICAS_HOLD_SEC must be 60; got ${got}"
 
 got="$(HPA_METRIC=gpu_utilization MAX_REPLICAS_HOLD_SEC=180 agent_common_resolve_max_replicas_hold_sec hermes)"
 [[ "${got}" == "180" ]] \
@@ -55,20 +46,7 @@ got="$(HPA_METRIC=gpu_utilization MAX_REPLICAS_HOLD_SEC=0 agent_common_resolve_m
   || fail "explicit MAX_REPLICAS_HOLD_SEC=0 must win; got ${got}"
 
 got="$(HPA_METRIC=gpu_utilization agent_common_resolve_max_replicas_hold_sec openclaw)"
-[[ "${got}" == "180" ]] \
-  || fail "OpenClaw GPU util default MAX_REPLICAS_HOLD_SEC must be 180; got ${got}"
-
-unset MAX_REPLICAS_HOLD_SEC || true
-got="$(HPA_METRIC=latency_avg agent_common_resolve_max_replicas_hold_sec openclaw)"
-[[ "${got}" == "180" ]] \
-  || fail "OpenClaw latency default MAX_REPLICAS_HOLD_SEC must be 180; got ${got}"
-
-got="$(HPA_METRIC=latency_avg agent_common_resolve_max_replicas_hold_sec hermes)"
-[[ "${got}" == "180" ]] \
-  || fail "Hermes latency default MAX_REPLICAS_HOLD_SEC must be 180; got ${got}"
-
-got="$(HPA_METRIC=latency_avg MAX_REPLICAS_HOLD_SEC=0 agent_common_resolve_max_replicas_hold_sec openclaw)"
 [[ "${got}" == "0" ]] \
-  || fail "explicit MAX_REPLICAS_HOLD_SEC=0 must win on latency; got ${got}"
+  || fail "OpenClaw GPU util hold default stays 0; got ${got}"
 
-echo "OK: one live invoke per sandbox; hold is 180s for GPU util and latency"
+echo "OK: Hermes GPU util default INFLIGHT is 4 and hold is 60s"

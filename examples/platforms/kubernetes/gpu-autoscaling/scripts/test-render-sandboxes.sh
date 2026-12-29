@@ -9,9 +9,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-unset NEMOCLAW_TARGET_NODE OPENCLAW_IMAGE_REF HERMES_IMAGE_REF DEEPAGENTS_IMAGE_REF \
-  GATEWAY_CONTEXT GPU_NAMESPACE ENABLE_ENVOY_LB INGRESS_NS
-
 fail() {
   echo "ERROR: $*" >&2
   exit 1
@@ -83,95 +80,12 @@ for name in names:
         raise SystemExit(f"{pairing} {name} still uses inline inference")
     if agent.get("inferenceRef") != "chat":
         raise SystemExit(f"{pairing} {name} inferenceRef")
-    tools = agent.get("tools") or {}
-    if kind == "nvidia.fabric.openclaw":
-        if tools.get("enabled") != []:
-            raise SystemExit(f"{pairing} {name} must set agent.tools.enabled: []")
-    elif "enabled" in tools:
-        raise SystemExit(f"{pairing} {name} unexpected tools.enabled")
-    k8s_cfg = sandboxes[name].get("driverConfig", {}).get("kubernetes", {})
-    volumes = k8s_cfg.get("volumes") or []
-    if kind == "nvidia.fabric.openclaw":
-        if len(volumes) != 1 or volumes[0].get("name") != "agent-data":
-            raise SystemExit(f"{pairing} {name} missing agent-data volume")
-        claim = volumes[0]["persistent_volume_claim"]["claim_name"]
-        if claim != f"{name}-data":
-            raise SystemExit(f"{pairing} {name} claim {claim}")
-        if volumes[0]["persistent_volume_claim"].get("read_only") is not False:
-            raise SystemExit(f"{pairing} {name} volume must set read_only: false")
-        mounts = k8s_cfg["containers"]["agent"]["volume_mounts"]
-        paths = {(m["mount_path"], m["sub_path"], m.get("read_only")) for m in mounts}
-        want = {
-            ("/sandbox/artifacts", "artifacts", False),
-            ("/sandbox/workspace", "workspace", False),
-            ("/sandbox/.cache", "cache", False),
-        }
-        if paths != want:
-            raise SystemExit(f"{pairing} {name} mounts {paths}")
-    elif volumes:
-        raise SystemExit(f"{pairing} {name} unexpected volumes")
-drivers = ((doc.get("spec") or {}).get("gateway") or {}).get("config", {}).get(
-    "openshell.drivers.kubernetes"
-) or {}
-if kind == "nvidia.fabric.openclaw":
-    if drivers.get("allow_driver_config") is not True:
-        raise SystemExit(f"{pairing} missing allow_driver_config")
-elif drivers.get("allow_driver_config"):
-    raise SystemExit(f"{pairing} unexpected allow_driver_config")
 PY
 }
 
-ENABLE_ENVOY_LB=0 check_pairing openclaw-ollama 5 nemoclaw-gpu-ollama-metrics-proxy GPU_OLLAMA_API_KEY nvidia.fabric.openclaw
-ENABLE_ENVOY_LB=0 check_pairing hermes-vllm 10 nemoclaw-gpu-vllm-metrics-proxy GPU_VLLM_API_KEY nvidia.fabric.hermes
-ENABLE_ENVOY_LB=0 check_pairing deepagents-nim 10 nemoclaw-gpu-nim-metrics-proxy GPU_NIM_API_KEY nvidia.fabric.langchain.deepagents
-
-# ENABLE_ENVOY_LB=1 must send Fabric chats through Envoy LeastRequest Service
-# DNS, not the metrics-proxy ClusterIP that pins OpenClaw keep-alive onto the
-# first GPUs, and not a dataplane pod IP (OpenShell isolated grants match
-# hostnames; a raw pod IP produced openclaw_invalid_response and 0% UTIL).
-# The stub is the Envoy dataplane Service lookup render-sandboxes.sh uses.
-fake_bin="$(mktemp -d)"
-trap 'rm -rf "${fake_bin}"' EXIT
-cat >"${fake_bin}/kubectl" <<'EOF'
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ "${1:-}" == "config" && "${2:-}" == "current-context" ]]; then
-  echo "test-context"
-  exit 0
-fi
-if [[ "${1:-}" == "get" && "${2:-}" == "services" ]]; then
-  cat <<'JSON'
-{"items":[{"metadata":{"name":"envoy-openclaw-ollama"},"spec":{"ports":[{"name":"http","port":80,"targetPort":8080}]}}]}
-JSON
-  exit 0
-fi
-if [[ "${1:-}" == "get" && "${2:-}" == "pods" ]]; then
-  cat <<'JSON'
-{"items":[{"status":{"podIP":"10.42.0.99"}}]}
-JSON
-  exit 0
-fi
-echo "unexpected kubectl $*" >&2
-exit 1
-EOF
-chmod +x "${fake_bin}/kubectl"
-envoy_rendered="$(
-  ENABLE_ENVOY_LB=1 GATEWAY_CONTEXT=test-context PATH="${fake_bin}:${PATH}" \
-    "${SCRIPT_DIR}/render-sandboxes.sh" openclaw-ollama 2
-)"
-RENDERED="${envoy_rendered}" python3 - <<'PY'
-import os
-import yaml
-
-doc = yaml.safe_load(os.environ["RENDERED"])
-got = next(iter(doc["spec"]["inferenceProviders"].values()))["endpoint"]
-if "inference.local" in got:
-    raise SystemExit(f"Envoy path still uses inference.local: {got}")
-if "metrics-proxy" in got and ":8081" in got:
-    raise SystemExit(f"ENABLE_ENVOY_LB=1 still pins metrics-proxy ClusterIP: {got}")
-if got != "http://envoy-openclaw-ollama.envoy-gateway-system.svc.cluster.local:80/v1":
-    raise SystemExit(f"ENABLE_ENVOY_LB=1 endpoint {got}")
-PY
+check_pairing openclaw-ollama 5 nemoclaw-gpu-ollama-metrics-proxy GPU_OLLAMA_API_KEY nvidia.fabric.openclaw
+check_pairing hermes-vllm 10 nemoclaw-gpu-vllm-metrics-proxy GPU_VLLM_API_KEY nvidia.fabric.hermes
+check_pairing deepagents-nim 10 nemoclaw-gpu-nim-metrics-proxy GPU_NIM_API_KEY nvidia.fabric.langchain.deepagents
 
 digest="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 ref="docker.io/library/nc-fabric@${digest}"
@@ -199,4 +113,4 @@ policy = drivers.get("image_pull_policy")
 if policy != "if_not_present":
     raise SystemExit(f"image_pull_policy {policy}")
 PY
-echo "OK: 6a/6b/6c attach metrics-proxy /v1, or Envoy Service DNS /v1 when ENABLE_ENVOY_LB=1"
+echo "OK: 6a/6b/6c attach each GPU chart Service /v1 with NVIDIA v1 gateway.target"
