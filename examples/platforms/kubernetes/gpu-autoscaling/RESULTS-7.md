@@ -18,21 +18,18 @@ The GPU-utilization client (`client-hermes.sh`) sent chats until every max repli
 | HPA metric | `gpu_utilization_percent`, target 40% | `gpu_utilization_percent`, target 40% |
 | Client | `INFLIGHT=4 MAX_TOKENS=2048 E2E_USERS=10` | `INFLIGHT=8 MAX_TOKENS=2048 E2E_USERS=10` |
 | Peak Ready replicas | 4 (eight GPUs) | 2 (eight GPUs) |
-| First poll to first HPA `currentReplicas` at max | about 136 s | about 72 s |
-| Max `currentReplicas` back to 1 | about 61 s | about 30 s |
 | Successful chats / errors | 195 / 0 | 560 / 0 |
 | Estimated reply tokens | 66,611 | 178,441 |
 
 Both runs reported `reached_target` and `scale_down_ok` as true.
 HPA `REPLICAS` is replica count, not GPU count. Super at four Ready replicas requested 2 × 4 = 8 GPUs. Ultra at two Ready replicas requested 4 × 2 = 8 GPUs.
-Times for `currentReplicas` come from the client's HPA poll CSV (`hpa_10users.csv`) and are approximate.
 The CSV does not record Ready count. HPA `currentReplicas` can count a pod that is not Ready yet. The Super fourth replica became Ready after `currentReplicas` reached four. The Ultra second replica became Ready several minutes after `currentReplicas` reached two (compile and autotune on the new pod).
 Reply tokens are estimated from reply length (about 4 characters per token), not reported by vLLM.
 `local.env` had `MAX_REPLICAS=8`. The calculator exports won, so HPA `spec.maxReplicas` was four for Super and two for Ultra.
 
-## Super HPA poll
+## Super HPA timeline
 
-UTC timestamps from `e2e-results/hermes-super/hpa_10users.csv`. Rows are the first poll at each `(currentReplicas, desiredReplicas)` pair.
+UTC timestamps from `e2e-results/hermes-super/hpa_10users.csv`. Rows are the first sample at each `(currentReplicas, desiredReplicas)` pair.
 
 | Time (UTC) | `currentReplicas` | `desiredReplicas` |
 | --- | --- | --- |
@@ -69,9 +66,9 @@ horizontalpodautoscaler.autoscaling/hermes-vllm   Deployment/hermes-vllm   77500
 
 The client printed that HPA wanted four replicas while three were Ready, then that four replicas were Ready, held 60 s, and returned to one replica.
 
-## Ultra HPA poll
+## Ultra HPA timeline
 
-UTC timestamps from `e2e-results/hermes-ultra/hpa_10users.csv`. Rows are the first poll at each `(currentReplicas, desiredReplicas)` pair.
+UTC timestamps from `e2e-results/hermes-ultra/hpa_10users.csv`. Rows are the first sample at each `(currentReplicas, desiredReplicas)` pair.
 
 | Time (UTC) | `currentReplicas` | `desiredReplicas` |
 | --- | --- | --- |

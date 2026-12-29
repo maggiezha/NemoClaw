@@ -7,22 +7,25 @@
 #
 #   ./scripts/render-mixed-sandboxes.sh > .local/openclaw-hermes.yaml
 #
-# Defaults: 2 OpenClaw sandboxes (user-0000, user-0001) and 6 Hermes
-# sandboxes (user-0002 through user-0007). Image digests come from
+# Defaults: 4 OpenClaw sandboxes (user-0000 through user-0003) and 4 Hermes
+# sandboxes (user-0004 through user-0007). Image digests come from
 # OPENCLAW_IMAGE_REF and HERMES_IMAGE_REF, or from the pairing files.
 # Gateway context comes from GATEWAY_CONTEXT or kubectl.
 # NEMOCLAW_TARGET_NODE pins sandboxes and sets allow_driver_config.
 # Default inference DNS uses one namespace per Helm release from
 # install-two-runtimes.sh. Set GPU_NAMESPACE to point both Services at
-# one shared namespace.
+# one shared namespace. ENABLE_ENVOY_LB=1 points each provider at Envoy
+# LeastRequest Service DNS /v1. ENABLE_ENVOY_LB=0 uses metrics-proxy.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EXAMPLE_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+# shellcheck source=hpa-common.sh
+source "${SCRIPT_DIR}/hpa-common.sh"
 
-OPENCLAW_USERS="${OPENCLAW_USERS:-2}"
-HERMES_USERS="${HERMES_USERS:-6}"
+OPENCLAW_USERS="${OPENCLAW_USERS:-4}"
+HERMES_USERS="${HERMES_USERS:-4}"
 VLLM_RELEASE="${VLLM_RELEASE:-nemoclaw-gpu-vllm}"
 OLLAMA_RELEASE="${OLLAMA_RELEASE:-nemoclaw-gpu-ollama}"
 
@@ -39,8 +42,40 @@ if ((OPENCLAW_USERS + HERMES_USERS > 32)); then
   exit 2
 fi
 
+if [[ -n "${GPU_NAMESPACE:-}" ]]; then
+  OLLAMA_NAMESPACE="${GPU_NAMESPACE}"
+  VLLM_NAMESPACE="${GPU_NAMESPACE}"
+else
+  OLLAMA_NAMESPACE="${OLLAMA_RELEASE}"
+  VLLM_NAMESPACE="${VLLM_RELEASE}"
+fi
+
+mixed_inference_endpoint() {
+  local release="${1:?release}"
+  local ns="${2:?namespace}"
+  local gateway_name
+  gateway_name="$(
+    RELEASE="${release}" CHART_NAME=nemoclaw-gpu hpa_common_legacy_metrics_proxy_name
+  )"
+  case "${ENABLE_ENVOY_LB:-0}" in
+    1)
+      hpa_common_envoy_dataplane_base_url "${ns}" "${gateway_name}"
+      ;;
+    0)
+      hpa_common_metrics_proxy_service_base_url "${ns}" "${gateway_name}" 8081
+      ;;
+    *)
+      echo "ENABLE_ENVOY_LB must be 0 or 1" >&2
+      return 2
+      ;;
+  esac
+}
+
+OLLAMA_ENDPOINT="$(mixed_inference_endpoint "${OLLAMA_RELEASE}" "${OLLAMA_NAMESPACE}")" || exit 1
+VLLM_ENDPOINT="$(mixed_inference_endpoint "${VLLM_RELEASE}" "${VLLM_NAMESPACE}")" || exit 1
+
 python3 - "${EXAMPLE_DIR}" "${OPENCLAW_USERS}" "${HERMES_USERS}" \
-  "${OLLAMA_RELEASE}" "${VLLM_RELEASE}" <<'PY'
+  "${OLLAMA_RELEASE}" "${VLLM_RELEASE}" "${OLLAMA_ENDPOINT}" "${VLLM_ENDPOINT}" <<'PY'
 import copy
 import os
 import shutil
@@ -55,6 +90,8 @@ openclaw_users = int(sys.argv[2])
 hermes_users = int(sys.argv[3])
 ollama_release = sys.argv[4]
 vllm_release = sys.argv[5]
+ollama_endpoint = sys.argv[6]
+vllm_endpoint = sys.argv[7]
 
 
 class DumpWithoutAliases(yaml.SafeDumper):
@@ -76,20 +113,10 @@ def first_sandbox(doc: dict, path_name: str) -> dict:
     return next(iter(sandboxes.values()))
 
 
-def service_url(release: str, namespace: str) -> str:
-    return (
-        f"http://{release}-metrics-proxy.{namespace}.svc.cluster.local:8081/v1"
-    )
-
-
 openclaw = load_pairing("openclaw-ollama")
 hermes = load_pairing("hermes-vllm")
 openclaw_template = first_sandbox(openclaw, "openclaw-ollama.yaml")
 hermes_template = first_sandbox(hermes, "hermes-vllm.yaml")
-
-shared_namespace = (os.environ.get("GPU_NAMESPACE") or "").strip()
-ollama_namespace = shared_namespace or ollama_release
-vllm_namespace = shared_namespace or vllm_release
 
 doc = copy.deepcopy(openclaw)
 doc["metadata"]["name"] = os.environ.get("MIXED_NAME") or "gpu-autoscaling-openclaw-hermes"
@@ -112,6 +139,40 @@ if not context and shutil.which("kubectl"):
         context = ""
 if context:
     k8s["context"] = context
+
+OPENCLAW_KIND = "nvidia.fabric.openclaw"
+SUBPATHS = (
+    ("/sandbox/artifacts", "artifacts"),
+    ("/sandbox/workspace", "workspace"),
+    ("/sandbox/.cache", "cache"),
+)
+
+
+def attach_openclaw_storage(name: str, sandbox: dict) -> bool:
+    if sandbox.get("harness", {}).get("kind") != OPENCLAW_KIND:
+        return False
+    k8s_cfg = sandbox.setdefault("driverConfig", {}).setdefault("kubernetes", {})
+    k8s_cfg["volumes"] = [
+        {
+            "name": "agent-data",
+            "persistent_volume_claim": {
+                "claim_name": f"{name}-data",
+                "read_only": False,
+            },
+        }
+    ]
+    k8s_cfg.setdefault("containers", {}).setdefault("agent", {})["volume_mounts"] = [
+        {
+            "name": "agent-data",
+            "mount_path": mount_path,
+            "sub_path": sub_path,
+            "read_only": False,
+        }
+        for mount_path, sub_path in SUBPATHS
+    ]
+    return True
+
+
 target_node = (os.environ.get("NEMOCLAW_TARGET_NODE") or "").strip()
 if target_node:
     drivers = (
@@ -136,13 +197,13 @@ doc["spec"]["inferenceProviders"] = {
     "gpu-ollama": provider(
         "gpu-ollama",
         openclaw,
-        service_url(ollama_release, ollama_namespace),
+        ollama_endpoint,
         "GPU_OLLAMA_API_KEY",
     ),
     "gpu-vllm": provider(
         "gpu-vllm",
         hermes,
-        service_url(vllm_release, vllm_namespace),
+        vllm_endpoint,
         "GPU_VLLM_API_KEY",
     ),
 }
@@ -187,6 +248,16 @@ for index in range(hermes_users):
     sandboxes[f"user-{offset + index:04d}"] = place(
         hermes_template, "hermes", "gpu-vllm", "NEMOCLAW_HERMES_IMAGE_METADATA"
     )
+has_openclaw = False
+for name, sandbox in sandboxes.items():
+    if attach_openclaw_storage(name, sandbox):
+        has_openclaw = True
+if has_openclaw:
+    drivers = (
+        gateway.setdefault("config", {})
+        .setdefault("openshell.drivers.kubernetes", {})
+    )
+    drivers["allow_driver_config"] = True
 doc["spec"]["sandboxes"] = sandboxes
 
 sys.stdout.write(

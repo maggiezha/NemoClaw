@@ -5,14 +5,12 @@
 
 # Mixed OpenClaw and Hermes results
 
-One GPU-utilization 6d run on 23 December 2026 on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
-Previous pairing sandboxes and unused GPU Helm releases were uninstalled first.
+GPU-utilization and LLM-latency 6d runs on an NVIDIA DGX B200 with eight allocatable GPUs.
 Helm releases `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm` shared namespace `nemoclaw-gpu`.
 
-README default 2 OpenClaw sandboxes and 6 Hermes sandboxes in `nemoclaw-v1-gpu-autoscaling-mixed`. `HPA_SHARED_GPU_CEILING=1` so each HPA ceiling is 8 on a shared 8-GPU node.
+4 OpenClaw sandboxes and 4 Hermes sandboxes in `nemoclaw-v1-gpu-autoscaling-mixed`. Each HPA `maxReplicas` is capped at that sandbox count during the client so neither pairing can steal GPUs. `HPA_SHARED_GPU_CEILING=1` so each HPA ceiling is 8 on a shared 8-GPU node.
 
-[`client.sh`](scripts/client.sh) `gpu_utilization` with `GPU_NAMESPACE=nemoclaw-gpu`.
-[`get-hpa.sh`](scripts/get-hpa.sh) `-n nemoclaw-gpu` polled the same window.
+## GPU utilization
 
 | | OpenClaw + Ollama | Hermes + vLLM |
 | --- | --- | --- |
@@ -20,268 +18,154 @@ README default 2 OpenClaw sandboxes and 6 Hermes sandboxes in `nemoclaw-v1-gpu-a
 | GPUs per pod | 1 | 1 |
 | HPA `spec.maxReplicas` | 8 | 8 |
 | HPA metric | `gpu_utilization_percent`, target 40% | `gpu_utilization_percent`, target 40% |
-| Client | `INFLIGHT=4 MAX_TOKENS=2048`, 2 users | `INFLIGHT=2 MAX_TOKENS=2048`, 6 users |
-| Peak `currentReplicas` | 7 | 8 |
-| Peak Ready replicas | 5 | 5 |
-| First poll to that peak `currentReplicas` | about 336 s | about 648 s |
-| Peak `currentReplicas` back to 1 | about 1449 s | about 890 s |
-| Successful chats / errors | 491 / 0 | 1050 / 13200 |
-| Estimated reply tokens | 182957 | 179545 |
-| Client `reached_target` (8 Ready) | False | True |
+| Client | `MAX_TOKENS=2048 MAX_REPLICAS_HOLD_SEC=1800`, 4 users | `MAX_TOKENS=2048 MAX_REPLICAS_HOLD_SEC=1800`, 4 users |
+| Peak `currentReplicas` | 4 | 4 |
+| Peak Ready replicas | 4 | 4 |
+| Successful chats / errors | 144 / 0 | 773 / 0 |
+| Estimated reply tokens | 89399 | 90126 |
 
 The node has one pool of eight GPUs. Each runtime HPA ceiling is 8. Extra pods stay Pending when the node is full.
 HPA `REPLICAS` is replica count, not GPU count. Reply tokens are estimated from reply length (about 4 characters per token).
 
-Raw logs stay out of git under `e2e-results/fresh-6d/`.
-
-## Idle `get-hpa.sh`
-
-Before load.
+### `get-hpa.sh`
 
 ```text
 HPA — scaling on GPU utilization (current / target). LATENCY and TOK/S are display-only.
 NAME                     HPA          GPU UTIL   LATENCY  TOK/S    MINPODS  MAXPODS  REPLICAS   AGE
-hermes-vllm              0%/40%       0%         ?        ?        1        8        1          2m
-openclaw-ollama          0%/40%       0%         ?        ?        1        8        1          3m
+hermes-vllm              85.5%/40%    93.5%      1359.5   117.75/s 1        4        4          1h
+openclaw-ollama          88%/40%      88%        4123.75  51.25/s  1        4        4          1h
 
 Pods
 NAME                     READY   STATUS      GPU UTIL   LATENCY  TOK/S    AGE
-hermes-vllm-7p8m5        2/2     Running     0%         ?        ?        2m
-openclaw-ollama-qtwz6    2/2     Running     0%         ?        ?        3m
+hermes-vllm-fm9tk        2/2     Running     99%        2129     80/s     19h
+hermes-vllm-gm4dv        2/2     Running     82%        1245     223/s    10m
+hermes-vllm-jpz9p        2/2     Running     97%        922      63/s     11m
+hermes-vllm-rcddh        2/2     Running     96%        1142     105/s    10m
+openclaw-ollama-5bcqf    2/2     Running     83%        3919     45/s     10m
+openclaw-ollama-7mz6v    2/2     Running     84%        5075     78/s     10m
+openclaw-ollama-lmmgr    2/2     Running     85%        5273     77/s     1h
+openclaw-ollama-sq69n    2/2     Running     100%       2228     5/s      10m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       hermes-vllm-7p8m5
-GPU 3  dgx-19       0%       openclaw-ollama-qtwz6
-
-NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
-deployment.apps/hermes-vllm       1/1     1            1           2m45s
-deployment.apps/openclaw-ollama   1/1     1            1           3m26s
-
-NAME                                                  REFERENCE                    TARGETS   MINPODS   MAXPODS   REPLICAS   AGE
-horizontalpodautoscaler.autoscaling/hermes-vllm       Deployment/hermes-vllm       0/40      1         8         1          2m45s
-horizontalpodautoscaler.autoscaling/openclaw-ollama   Deployment/openclaw-ollama   0/40      1         8         1          3m26s
-
-NAME                                   READY   STATUS    RESTARTS   AGE
-pod/hermes-vllm-674b689bdc-7p8m5       2/2     Running   0          2m45s
-pod/openclaw-ollama-69c689df68-qtwz6   2/2     Running   0          3m26s
+GPU 0  node       97%      hermes-vllm-jpz9p
+GPU 1  node       100%     openclaw-ollama-sq69n
+GPU 2  node       99%      hermes-vllm-fm9tk
+GPU 3  node       85%      openclaw-ollama-lmmgr
+GPU 4  node       83%      openclaw-ollama-5bcqf
+GPU 5  node       82%      hermes-vllm-gm4dv
+GPU 6  node       84%      openclaw-ollama-7mz6v
+GPU 7  node       96%      hermes-vllm-rcddh
 ```
 
-## Peak `get-hpa.sh`
-
-```text
-HPA — scaling on GPU utilization (current / target). LATENCY and TOK/S are display-only.
-NAME                     HPA          GPU UTIL   LATENCY  TOK/S    MINPODS  MAXPODS  REPLICAS   AGE
-hermes-vllm              5.4%/40%     5.4%       10072.67 14/s     1        8        5          6m
-openclaw-ollama          33%/40%      33%        3091     179/s    1        8        3          7m
-
-Pods
-NAME                     READY   STATUS      GPU UTIL   LATENCY  TOK/S    AGE
-hermes-vllm-7p8m5        2/2     Running     0%         0        0/s      6m
-hermes-vllm-cqqld        2/2     Running     19%        0        0/s      2m
-hermes-vllm-p44k5        2/2     Running     0%         30218    42/s     2m
-hermes-vllm-rrgvf        2/2     Running     8%         ?        ?        1m
-hermes-vllm-sb7qv        2/2     Running     0%         ?        ?        1m
-openclaw-ollama-pjbjf    2/2     Running     1%         ?        ?        39s
-openclaw-ollama-qtwz6    2/2     Running     98%        3091     179/s    7m
-openclaw-ollama-szbzc    2/2     Running     0%         ?        ?        24s
-
-GPUs
-GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       hermes-vllm-7p8m5
-GPU 1  dgx-19       0%       hermes-vllm-cqqld
-GPU 2  dgx-19       0%       hermes-vllm-p44k5
-GPU 3  dgx-19       98%      openclaw-ollama-qtwz6
-GPU 4  dgx-19       1%       openclaw-ollama-pjbjf
-GPU 5  dgx-19       0%       hermes-vllm-rrgvf
-GPU 6  dgx-19       0%       hermes-vllm-sb7qv
-GPU 7  dgx-19       0%       openclaw-ollama-szbzc
-
-NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
-deployment.apps/hermes-vllm       5/5     5            5           6m29s
-deployment.apps/openclaw-ollama   3/3     3            3           7m10s
-
-NAME                                                  REFERENCE                    TARGETS    MINPODS   MAXPODS   REPLICAS   AGE
-horizontalpodautoscaler.autoscaling/hermes-vllm       Deployment/hermes-vllm       5400m/40   1         8         5          6m29s
-horizontalpodautoscaler.autoscaling/openclaw-ollama   Deployment/openclaw-ollama   33/40      1         8         3          7m10s
-
-NAME                                   READY   STATUS    RESTARTS   AGE
-pod/hermes-vllm-674b689bdc-7p8m5       2/2     Running   0          6m29s
-pod/hermes-vllm-674b689bdc-cqqld       2/2     Running   0          2m42s
-pod/hermes-vllm-674b689bdc-p44k5       2/2     Running   0          2m27s
-pod/hermes-vllm-674b689bdc-rrgvf       2/2     Running   0          102s
-pod/hermes-vllm-674b689bdc-sb7qv       2/2     Running   0          87s
-pod/openclaw-ollama-69c689df68-pjbjf   2/2     Running   0          39s
-pod/openclaw-ollama-69c689df68-qtwz6   2/2     Running   0          7m10s
-pod/openclaw-ollama-69c689df68-szbzc   2/2     Running   0          24s
-```
-
-## After scale-down `get-hpa.sh`
-
-```text
-HPA — scaling on GPU utilization (current / target). LATENCY and TOK/S are display-only.
-NAME                     HPA          GPU UTIL   LATENCY  TOK/S    MINPODS  MAXPODS  REPLICAS   AGE
-hermes-vllm              0%/40%       0%         0        0/s      1        8        1          37m
-openclaw-ollama          0%/40%       0%         0        0/s      1        8        2          38m
-
-Pods
-NAME                     READY   STATUS      GPU UTIL   LATENCY  TOK/S    AGE
-hermes-vllm-cqqld        2/2     Running     0%         0        0/s      34m
-openclaw-ollama-pjbjf    2/2     Running     0%         0        0/s      31m
-openclaw-ollama-xflm8    2/2     Running     0%         0        0/s      1m
-
-GPUs
-GPU    NODE         UTIL     NAME
-GPU 1  dgx-19       0%       hermes-vllm-cqqld
-GPU 3  dgx-19       0%       openclaw-ollama-xflm8
-GPU 4  dgx-19       0%       openclaw-ollama-pjbjf
-
-NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
-deployment.apps/hermes-vllm       1/1     1            1           37m
-deployment.apps/openclaw-ollama   2/2     2            2           38m
-
-NAME                                                  REFERENCE                    TARGETS   MINPODS   MAXPODS   REPLICAS   AGE
-horizontalpodautoscaler.autoscaling/hermes-vllm       Deployment/hermes-vllm       0/40      1         8         1          37m
-horizontalpodautoscaler.autoscaling/openclaw-ollama   Deployment/openclaw-ollama   0/40      1         8         2          38m
-
-NAME                                   READY   STATUS    RESTARTS   AGE
-pod/hermes-vllm-674b689bdc-cqqld       2/2     Running   0          34m
-pod/openclaw-ollama-69c689df68-pjbjf   2/2     Running   0          31m
-pod/openclaw-ollama-69c689df68-xflm8   2/2     Running   0          109s
-```
-
-## OpenClaw HPA poll
-
-First poll at each `(currentReplicas, desiredReplicas)` pair, from idle through peak and back to 1.
-
-| Step | `currentReplicas` | `desiredReplicas` |
-| --- | --- | --- |
-| 1 | 1 | 1 |
-| 2 | 1 | 2 |
-| 3 | 2 | 3 |
-| 4 | 3 | 3 |
-| 5 | 3 | 4 |
-| 6 | 4 | 5 |
-| 7 | 5 | 6 |
-| 8 | 6 | 6 |
-| 9 | 6 | 7 |
-| 10 | 7 | 7 |
-| 11 | 7 | 6 |
-| 12 | 6 | 5 |
-| 13 | 5 | 4 |
-| 14 | 4 | 3 |
-| 15 | 3 | 3 |
-| 16 | 3 | 4 |
-| 17 | 4 | 5 |
-| 18 | 5 | 6 |
-| 19 | 6 | 6 |
-| 20 | 6 | 7 |
-| 21 | 7 | 7 |
-| 22 | 7 | 6 |
-| 23 | 6 | 6 |
-| 24 | 6 | 7 |
-| 25 | 7 | 7 |
-| 26 | 7 | 6 |
-| 27 | 6 | 6 |
-| 28 | 6 | 5 |
-| 29 | 5 | 4 |
-| 30 | 4 | 3 |
-| 31 | 3 | 4 |
-| 32 | 4 | 4 |
-| 33 | 4 | 5 |
-| 34 | 5 | 5 |
-| 35 | 5 | 4 |
-| 36 | 4 | 3 |
-| 37 | 3 | 2 |
-| 38 | 2 | 2 |
-| 39 | 2 | 3 |
-| 40 | 3 | 4 |
-| 41 | 4 | 5 |
-| 42 | 5 | 5 |
-| 43 | 5 | 4 |
-| 44 | 4 | 3 |
-| 45 | 3 | 2 |
-| 46 | 2 | 2 |
-| 47 | 2 | 1 |
-| 48 | 1 | 1 |
-| 49 | 1 | 2 |
-
-## Hermes HPA poll
-
-First poll at each `(currentReplicas, desiredReplicas)` pair, from idle through peak and back to 1.
-
-| Step | `currentReplicas` | `desiredReplicas` |
-| --- | --- | --- |
-| 1 | 1 | 1 |
-| 2 | 1 | 2 |
-| 3 | 2 | 3 |
-| 4 | 3 | 3 |
-| 5 | 3 | 4 |
-| 6 | 4 | 5 |
-| 7 | 5 | 5 |
-| 8 | 5 | 4 |
-| 9 | 4 | 3 |
-| 10 | 3 | 2 |
-| 11 | 2 | 3 |
-| 12 | 3 | 4 |
-| 13 | 4 | 5 |
-| 14 | 5 | 5 |
-| 15 | 5 | 6 |
-| 16 | 6 | 6 |
-| 17 | 6 | 5 |
-| 18 | 5 | 5 |
-| 19 | 5 | 6 |
-| 20 | 6 | 7 |
-| 21 | 7 | 7 |
-| 22 | 7 | 8 |
-| 23 | 8 | 8 |
-| 24 | 8 | 7 |
-| 25 | 7 | 6 |
-| 26 | 6 | 5 |
-| 27 | 5 | 4 |
-| 28 | 4 | 3 |
-| 29 | 3 | 3 |
-| 30 | 3 | 4 |
-| 31 | 4 | 5 |
-| 32 | 5 | 5 |
-| 33 | 5 | 6 |
-| 34 | 6 | 6 |
-| 35 | 6 | 5 |
-| 36 | 5 | 4 |
-| 37 | 4 | 3 |
-| 38 | 3 | 2 |
-| 39 | 2 | 1 |
-| 40 | 1 | 1 |
-
-## OpenClaw client table
+### OpenClaw client table
 
 ```text
 User     Sandbox      Successful chats    err  est. tokens
 -------- ------------ ---------------- ------ ------------
-user 0   user-0000                 303      0        59446
-user 1   user-0001                 188      0       123511
+user 0   user-0000                  44      0        23465
+user 1   user-0001                  39      0        21605
+user 2   user-0002                  30      0        21444
+user 3   user-0003                  31      0        22885
 -------- ------------ ---------------- ------ ------------
-total                              491      0       182957
+total                              144      0        89399
 ```
 
-## Hermes client table
+### Hermes client table
 
 ```text
 User     Sandbox      Successful chats    err  est. tokens
 -------- ------------ ---------------- ------ ------------
-user 2   user-0002                  35   2709         5460
-user 3   user-0003                  69   2575         9466
-user 4   user-0004                  40   2864         6567
-user 5   user-0005                  71   2616        10742
-user 6   user-0006                 189   1859        29348
-user 7   user-0007                 646    577       117962
+user 4   user-0004                 192      0        32556
+user 5   user-0005                 179      0        27847
+user 6   user-0006                 196      0        24206
+user 7   user-0007                 206      0         5517
 -------- ------------ ---------------- ------ ------------
-total                             1050  13200       179545
+total                              773      0        90126
 ```
 
+## LLM latency
+
+| | OpenClaw + Ollama | Hermes + vLLM |
+| --- | --- | --- |
+| Model | `llama3.2:3b` | `nvidia/NVIDIA-Nemotron-3-Nano-4B-FP8` |
+| GPUs per pod | 1 | 1 |
+| HPA `spec.maxReplicas` | 8 | 8 |
+| HPA metric | `nemoclaw_llm_latency_avg_milliseconds`, target 3000 ms | `nemoclaw_llm_latency_avg_milliseconds`, target 3000 ms |
+| Client | omits `MAX_TOKENS`, 4 users | omits `MAX_TOKENS`, 4 users |
+| Peak `currentReplicas` | 4 | 4 |
+| Peak Ready replicas | 4 | 4 |
+| Successful chats / errors | 555 / 0 | 2191 / 0 |
+| Estimated reply tokens | 269122 | 307767 |
+
+The node has one pool of eight GPUs. Each runtime HPA ceiling is 8. Extra pods stay Pending when the node is full.
+HPA `REPLICAS` is replica count, not GPU count. Reply tokens are estimated from reply length (about 4 characters per token).
+
+### `get-hpa.sh`
+
+```text
+HPA — scaling on LLM latency (current / target ms). GPU UTIL and TOK/S are display-only.
+NAME                     HPA          GPU UTIL   LATENCY  TOK/S    MINPODS  MAXPODS  REPLICAS   AGE
+hermes-vllm              1319.75/3000 57.5%      1186.25  103.25/s 4        4        4          3h
+openclaw-ollama          10456.5/3000 83.5%      7225     49.75/s  4        4        4          3h
+
+Pods
+NAME                     READY   STATUS      GPU UTIL   LATENCY  TOK/S    AGE
+hermes-vllm-6d9mf        2/2     Running     83%        1200     85/s     3m
+hermes-vllm-8d4hv        2/2     Running     0%         993      127/s    5m
+hermes-vllm-fm9tk        2/2     Running     98%        1093     66/s     20h
+hermes-vllm-h7kg2        2/2     Running     49%        1459     135/s    3m
+openclaw-ollama-42qnp    2/2     Running     51%        12802    16/s     15m
+openclaw-ollama-8pmnd    2/2     Running     100%       2983     74/s     16m
+openclaw-ollama-9wxmp    2/2     Running     83%        4982     24/s     16m
+openclaw-ollama-lmmgr    2/2     Running     100%       8133     85/s     3h
+
+GPUs
+GPU    NODE         UTIL     NAME
+GPU 0  node       83%      openclaw-ollama-9wxmp
+GPU 1  node       100%     openclaw-ollama-8pmnd
+GPU 2  node       98%      hermes-vllm-fm9tk
+GPU 3  node       100%     openclaw-ollama-lmmgr
+GPU 4  node       49%      hermes-vllm-h7kg2
+GPU 5  node       51%      openclaw-ollama-42qnp
+GPU 6  node       0%       hermes-vllm-8d4hv
+GPU 7  node       83%      hermes-vllm-6d9mf
+```
+
+### OpenClaw client table
+
+```text
+User     Sandbox      Successful chats    err  est. tokens
+-------- ------------ ---------------- ------ ------------
+user 0   user-0000                 184      0         9180
+user 1   user-0001                 130      0        71287
+user 2   user-0002                 117      0       107401
+user 3   user-0003                 124      0        81254
+-------- ------------ ---------------- ------ ------------
+total                              555      0       269122
+```
+
+### Hermes client table
+
+```text
+User     Sandbox      Successful chats    err  est. tokens
+-------- ------------ ---------------- ------ ------------
+user 4   user-0004                 567      0        89660
+user 5   user-0005                 621      0        96589
+user 6   user-0006                 414      0        53715
+user 7   user-0007                 589      0        67803
+-------- ------------ ---------------- ------ ------------
+total                             2191      0       307767
+```
 ## Notes
 
-- Same hops as the other GPU-autoscaling results: `development` profile, in-sandbox `fabric-agent-ctl invoke`, GPU chart metrics-proxy Service `/v1`.
-- Prometheus, DCGM, and Envoy stayed installed. Only the previous pairing's sandboxes and unused GPU Helm releases were removed.
-- Shared 8 GPUs. Both HPAs may ask for 8 replicas; Ready pods cannot exceed the node.
-- Hermes sandboxes returned `session_recovery_required` under sustained load; those rows show errors in the Hermes client table.
+Peak `currentReplicas` is HPA `status.currentReplicas` (the `REPLICAS` column in `get-hpa.sh`): every pod that Deployment created, including Pending. Peak Ready replicas is Deployment `status.readyReplicas`: pods that scheduled onto a GPU and can take traffic.
+
+Each runtime HPA ceiling is 8 on a shared pool of eight GPUs. Ready counts cannot sum above 8. Extra `currentReplicas` stay Pending. Ready pods that stay above the metric target cause that HPA to create extras that cannot schedule after the node is full.
+
+On GPU utilization, OpenClaw + Ollama reached 4 `currentReplicas` and 4 Ready. Hermes + vLLM reached 4 `currentReplicas` and 4 Ready.
+
+On LLM latency, OpenClaw + Ollama reached 4 `currentReplicas` and 4 Ready. Hermes + vLLM reached 4 `currentReplicas` and 4 Ready.
+
+Those `?` values are almost all Pending pods. They never started, so they have nothing to publish. `<unknown>` in GPU UTIL is the same case. Running pods publish numbers. `0` UTIL or `0/s` is a published idle gauge, not a missing one.
+

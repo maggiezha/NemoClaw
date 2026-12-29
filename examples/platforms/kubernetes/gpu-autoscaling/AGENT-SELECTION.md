@@ -5,7 +5,7 @@
 
 # Agent selection
 
-The [README quick start](README.md#quick-start-guide) can apply one pairing ([6a](README.md#6a-openclaw-with-ollama), [6b](README.md#6b-hermes-with-vllm), [6c](README.md#6c-deep-agents-with-nim)) or OpenClaw and Hermes together ([6d](README.md#6d-apply-the-mixed-sandboxes)). Each pairing file in this directory is the template for that harness: a managed OpenShell gateway (`spec.gateway.target.kubernetes`), Fabric sandboxes, and an attached GPU chart Service `/v1` (`/v1/models` and `/v1/chat/completions`). [`render-sandboxes.sh`](scripts/render-sandboxes.sh) expands one file. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) combines OpenClaw and Hermes. Envoy is optional.
+The [README quick start](README.md#quick-start-guide) can apply one pairing ([6a](README.md#6a-openclaw-with-ollama), [6b](README.md#6b-hermes-with-vllm), [6c](README.md#6c-deep-agents-with-nim)) or OpenClaw and Hermes together ([6d](README.md#6d-apply-the-mixed-sandboxes)). Each pairing file in this directory is the template for that harness: a managed OpenShell gateway (`spec.gateway.target.kubernetes`), Fabric sandboxes, and an attached GPU `/v1` (`/v1/models` and `/v1/chat/completions`). [`render-sandboxes.sh`](scripts/render-sandboxes.sh) expands one file. `ENABLE_ENVOY_LB=1` is the documented path: it points that `/v1` at Envoy LeastRequest so every Ready GPU can receive chats. `ENABLE_ENVOY_LB=0` skips Envoy; chats stay on the first GPUs. [`render-mixed-sandboxes.sh`](scripts/render-mixed-sandboxes.sh) combines OpenClaw and Hermes.
 
 | | OpenClaw + Ollama | Hermes + vLLM | Deep Agents + NIM |
 | --- | --- | --- | --- |
@@ -13,7 +13,7 @@ The [README quick start](README.md#quick-start-guide) can apply one pairing ([6a
 | `harness.kind` | `nvidia.fabric.openclaw` | `nvidia.fabric.hermes` | `nvidia.fabric.langchain.deepagents` |
 | Chart `INFERENCE_RUNTIME` | `ollama` | `vllm` | `nim` |
 | GPU Deployment / HPA | `openclaw-ollama` | `hermes-vllm` | `deepagents-nim` |
-| Sandboxes in mixed apply (6d) | `user-0000`–`user-0001` | `user-0002`–`user-0007` | not in 6d |
+| Sandboxes in mixed apply (6d) | `user-0000`–`user-0003` | `user-0004`–`user-0007` | not in 6d |
 | Single-pairing namespace | `nemoclaw-v1-gpu-autoscaling-openclaw` | `nemoclaw-v1-gpu-autoscaling` | `nemoclaw-v1-gpu-autoscaling-dagent` |
 | Client | [`client-openclaw.sh`](scripts/client-openclaw.sh) | [`client-hermes.sh`](scripts/client-hermes.sh) | [`client-deepagents.sh`](scripts/client-deepagents.sh) |
 

@@ -9,7 +9,12 @@ import { timingSafeEqual } from "node:crypto";
 import http from "node:http";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { completionTokensFromUpstream, llmMetricsLines, recordLlmLatency } from "./metrics-proxy-metrics.ts";
+import {
+  beginLlmRequest,
+  completionTokensFromUpstream,
+  llmMetricsLines,
+  recordLlmLatency,
+} from "./metrics-proxy-metrics.ts";
 
 const PORT = Number(process.env.PORT || 8081);
 const BASE_URL = (process.env.INFERENCE_BASE_URL || "http://127.0.0.1:11434/v1").replace(/\/$/, "");
@@ -140,6 +145,7 @@ async function proxyChatCompletions(req, res) {
   }
   body.model = MODEL;
   const llmStart = performance.now();
+  const endInflight = beginLlmRequest();
   let llmOk = false;
   let contentType = "application/json";
   const tapChunks = [];
@@ -185,6 +191,7 @@ async function proxyChatCompletions(req, res) {
       res.destroy();
     }
   } finally {
+    endInflight();
     const tokens = llmOk
       ? completionTokensFromUpstream(Buffer.concat(tapChunks).toString("utf8"), contentType)
       : 0;

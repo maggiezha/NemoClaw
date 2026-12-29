@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
 import yaml
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import SchemaError
+
+# Envoy dataplane pod IP:port/v1 when ClusterIP hairpin drops same-node SYNs.
+_POD_V1 = re.compile(r"^http://\d{1,3}(?:\.\d{1,3}){3}:\d+/v1$")
 
 
 def load_schema(path: Path) -> dict:
@@ -26,7 +28,7 @@ def load_document(path: Path) -> object:
 
 
 def check_in_cluster_inference(document: object, path: Path) -> str | None:
-    """Require GPU chart Service DNS /v1."""
+    """Require GPU Service DNS /v1 or Envoy dataplane pod /v1."""
     blob = json.dumps(document)
     if "compatible-endpoint" in blob or "NEMOCLAW_INFERENCE_PROVIDER_ID" in blob:
         return f"{path}: inference must use spec.inferenceProviders, not compatible-endpoint"
@@ -47,9 +49,13 @@ def check_in_cluster_inference(document: object, path: Path) -> str | None:
             return f"{path}: inferenceProviders.{name}.endpoint must not use inference.local"
         if api != "openai-completions":
             return f"{path}: inferenceProviders.{name}.api must be openai-completions"
-        if ".svc.cluster.local:" not in endpoint or not endpoint.rstrip("/").endswith("/v1"):
+        trimmed = endpoint.rstrip("/")
+        service_dns = ".svc.cluster.local:" in endpoint and trimmed.endswith("/v1")
+        envoy_pod = _POD_V1.fullmatch(trimmed) is not None
+        if not service_dns and not envoy_pod:
             return (
-                f"{path}: inferenceProviders.{name}.endpoint must be cluster Service DNS /v1"
+                f"{path}: inferenceProviders.{name}.endpoint must be cluster "
+                "Service DNS /v1 or Envoy dataplane pod /v1"
             )
     return None
 
@@ -64,6 +70,13 @@ def main() -> int:
     )
     parser.add_argument("yaml_files", nargs="+", type=Path)
     args = parser.parse_args()
+
+    try:
+        from jsonschema import Draft202012Validator
+        from jsonschema.exceptions import SchemaError
+    except ImportError as exc:
+        print(f"schema error: {exc}", file=sys.stderr)
+        return 2
 
     try:
         schema = load_schema(args.schema)

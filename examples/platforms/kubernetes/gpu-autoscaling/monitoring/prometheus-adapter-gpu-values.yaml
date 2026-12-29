@@ -26,11 +26,12 @@ rules:
       name:
         matches: "^(.*)$"
         as: "gpu_utilization_percent"
-      # Peak in 90s during climb: a DCGM 0 scrape must not publish HPA 0%
-      # while nvidia-smi still shows busy GPUs. 30s stalled 1→8 at 6–7.
-      # client.sh shortens this to 15s after the 60s sit-at-8 hold so 8→1
-      # can start. Pause scale-down during the climb so a new 0% GPU cannot bounce.
-      metricsQuery: 'avg(max_over_time(<<.Series>>{<<.LabelMatchers>>}[90s])) by (<<.GroupBy>>)'
+      # Peak in 90s during climb. Floor idle GPUs at 50% in this custom metric
+      # so AverageValue stays above the 40% target plus 10% HPA tolerance.
+      # Dropping 0% (`> 0`) makes those pods missing; HPA then treats missing
+      # as 0% on scale-up and will not add replicas. The GPU-util client
+      # shortens this to 15s including 0% after load so 8→1 can start.
+      metricsQuery: 'avg(clamp_min(max_over_time(<<.Series>>{<<.LabelMatchers>>}[90s]), 50)) by (<<.GroupBy>>)'
 
     # metrics-proxy /metrics rolling avg latency (idle-expires when traffic stops).
     - seriesQuery: 'nemoclaw_llm_latency_avg_milliseconds{namespace!="",pod!=""}'

@@ -27,8 +27,9 @@ spec:
     gpu-nim:
       provider: openai
       api: openai-completions
-      # Metrics-proxy Service /v1 when ENABLE_ENVOY_LB=0. NVIDIA v1 uses the
-      # Envoy Service on port 80/v1 when Envoy is installed; see README.md.
+      # render-sandboxes.sh replaces this. ENABLE_ENVOY_LB=0 keeps metrics-proxy
+      # ClusterIP /v1. ENABLE_ENVOY_LB=1 uses Envoy LeastRequest Service DNS /v1
+      # so OpenShell isolated grants match a hostname.
       endpoint: http://nemoclaw-gpu-nim-metrics-proxy.nemoclaw-gpu.svc.cluster.local:8081/v1
       credential: {env: GPU_NIM_API_KEY}
   inferences:

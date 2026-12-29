@@ -725,6 +725,9 @@ hpa_common_workload_name() {
   if [[ -z "${runtime}" ]]; then
     runtime="$(agent_common_runtime_from_namespace "${ns}" 2>/dev/null || true)"
   fi
+  if [[ -z "${runtime}" && -n "${RELEASE:-}" ]]; then
+    runtime="$(agent_common_runtime_from_namespace "${RELEASE}" 2>/dev/null || true)"
+  fi
   if [[ -z "${agent}" && -n "${runtime}" ]]; then
     agent="$(agent_common_agent_for_runtime "${runtime}" 2>/dev/null || true)"
   fi
@@ -873,6 +876,95 @@ hpa_common_wait_hpa_replicas() {
   done
   echo "ERROR: HPA ${ns}/${hpa} is ${current:-?}/${desired:-?} after ${timeout_sec}s (want ${want}/${want})" >&2
   return 1
+}
+
+hpa_common_count_live_gpu_pods() {
+  local ns="${1:?namespace}"
+  local deploy="${2:?deployment}"
+  python3 - "${ns}" "${deploy}" <<'PY'
+import json
+import subprocess
+import sys
+
+ns, deploy = sys.argv[1], sys.argv[2]
+prefix = f"{deploy}-"
+try:
+    raw = subprocess.check_output(
+        ["kubectl", "get", "pods", "-n", ns, "-o", "json"],
+        stderr=subprocess.DEVNULL,
+    )
+    items = json.loads(raw).get("items") or []
+except Exception:
+    print(0)
+    raise SystemExit
+count = 0
+for pod in items:
+    meta = pod.get("metadata") or {}
+    if meta.get("deletionTimestamp"):
+        continue
+    phase = str((pod.get("status") or {}).get("phase") or "")
+    if phase in ("Succeeded", "Failed"):
+        continue
+    name = str(meta.get("name") or "")
+    if name == deploy or name.startswith(prefix):
+        count += 1
+print(count)
+PY
+}
+
+# Idle get-hpa must show one GPU pod. Wait out Terminating leftovers before
+# switching HPA metric or capturing the idle dump. stable_sec keeps current=1
+# long enough that scale-down has finished (a few minutes between metrics).
+hpa_common_wait_idle_gpu_pods() {
+  local ns="${1:?namespace}"
+  local deploy="${2:?deployment}"
+  local timeout_sec="${3:-300}"
+  local stable_sec="${4:-0}"
+  local last_print="${SECONDS}"
+  local live current deadline idle_since=""
+  if [[ "${E2E_CLIENT_QUIET_HPA:-0}" != "1" ]]; then
+    echo "Waiting for ${ns}/${deploy} idle (1 live GPU pod, up to ${timeout_sec}s, hold ${stable_sec}s)"
+  fi
+  hpa_common_wait_hpa_replicas "${ns}" "${deploy}" 1 "${timeout_sec}" || true
+  deadline=$((SECONDS + timeout_sec))
+  while ((SECONDS < deadline)); do
+    live="$(hpa_common_count_live_gpu_pods "${ns}" "${deploy}")"
+    current="$(kubectl get hpa "${deploy}" -n "${ns}" -o jsonpath='{.status.currentReplicas}' 2>/dev/null || true)"
+    if [[ "${live}" == "1" && "${current:-}" == "1" ]]; then
+      if [[ -z "${idle_since}" ]]; then
+        idle_since="${SECONDS}"
+      fi
+      if (( SECONDS - idle_since >= stable_sec )); then
+        if [[ "${E2E_CLIENT_QUIET_HPA:-0}" != "1" ]]; then
+          echo "${ns}/${deploy} idle: 1 live GPU pod"
+        fi
+        return 0
+      fi
+    else
+      idle_since=""
+    fi
+    if [[ "${E2E_CLIENT_QUIET_HPA:-0}" != "1" ]] && ((SECONDS - last_print >= 15)); then
+      echo "${ns}/${deploy} live GPU pods=${live:-?} HPA current=${current:-?} (want 1)"
+      last_print="${SECONDS}"
+    fi
+    sleep 5
+  done
+  echo "WARNING: ${ns}/${deploy} still has ${live:-?} live GPU pods after ${timeout_sec}s" >&2
+  return 1
+}
+
+hpa_common_dcgm_metrics_query() {
+  local secs="${1:?seconds}"
+  local omit_zeros="${2:-0}"
+  if [[ "${omit_zeros}" == "1" ]]; then
+    # Floor idle GPUs at 50% in the custom metric only. Dropping 0% (`> 0`) makes
+    # those pods missing; HPA then treats missing as 0% on scale-up and aborts
+    # because the ratio would reverse (1 busy 65% + 1 missing 0% → 32% < 40%).
+    # 50% is above the 40% target plus the default 10% HPA tolerance.
+    printf 'avg(clamp_min(max_over_time(<<.Series>>{<<.LabelMatchers>>}[%ss]), 50)) by (<<.GroupBy>>)' "${secs}"
+  else
+    printf 'avg(max_over_time(<<.Series>>{<<.LabelMatchers>>}[%ss])) by (<<.GroupBy>>)' "${secs}"
+  fi
 }
 
 hpa_common_hold_hpa_until_client() {
@@ -2102,22 +2194,20 @@ hpa_common_resume_hpa_scale_down() {
   fi
 }
 
-# DCGM peak window in Prometheus Adapter. 90s during GPU-util climb; 15s after
-# the client stops so 8→1 can start instead of sitting on a sticky peak.
-# Exit 2 from the editor means the query already matches: do not restart
-# prometheus-adapter, or 1→8 waits on a metrics blackout.
+# DCGM peak window in Prometheus Adapter. Climb uses 90s and floors idle
+# series at 50% so AverageValue stays above the 40% target (HPA treats
+# missing pods as 0% on scale-up). After load, 15s including 0% so 8→1
+# can start. Exit 2 from the editor means the query already matches: do
+# not restart prometheus-adapter.
 hpa_common_set_dcgm_peak_window() {
   local secs="${1:?seconds}"
+  local omit_zeros="${2:-0}"
   local ns="${MONITORING_NS:-monitoring}"
-  local rc=0
-  python3 - "${ns}" "${secs}" <<'PY' || rc=$?
+  local query rc=0
+  query="$(hpa_common_dcgm_metrics_query "${secs}" "${omit_zeros}")"
+  python3 - "${ns}" "${query}" <<'PY' || rc=$?
 import json, subprocess, sys
-ns, secs = sys.argv[1], sys.argv[2]
-query = (
-    "avg(max_over_time(<<.Series>>{<<.LabelMatchers>>}["
-    + secs
-    + "s])) by (<<.GroupBy>>)"
-)
+ns, query = sys.argv[1], sys.argv[2]
 raw = subprocess.check_output(["kubectl", "get", "cm", "prometheus-adapter", "-n", ns, "-o", "json"])
 cm = json.loads(raw)
 data = cm.get("data") or {}
@@ -2135,9 +2225,9 @@ if line_end < 0:
     line_end = len(text)
 prefix = text[line_start:idx]
 indent = prefix.split("metricsQuery:", 1)[0] if "metricsQuery:" in prefix else prefix
-new_line = f"{indent}metricsQuery: {query}"
+new_line = f"{indent}metricsQuery: '{query}'"
 old_line = text[line_start:line_end]
-if old_line.strip() == new_line.strip():
+if old_line.strip() in (new_line.strip(), new_line.replace("metricsQuery: '", "metricsQuery: ").rstrip("'")):
     sys.exit(2)
 cm["data"][key] = text[:line_start] + new_line + text[line_end:]
 subprocess.run(["kubectl", "apply", "-f", "-"], input=json.dumps(cm).encode(), check=True, stdout=subprocess.DEVNULL)

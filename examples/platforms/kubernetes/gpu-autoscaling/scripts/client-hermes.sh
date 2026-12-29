@@ -12,11 +12,13 @@
 #   E2E_USERS=10 ./scripts/render-sandboxes.sh hermes-vllm > .local/hermes-vllm-10.yaml
 #   nemoclaw apply --non-interactive --state-dir .local/gpu-autoscaling .local/hermes-vllm-10.yaml
 #
-# GPU util takes INFLIGHT and MAX_TOKENS on the client (Hermes 4 and 2048,
-# OpenClaw 4 and 2048, Deep Agents 3). Latency omits them. Hermes latency is
-# INFLIGHT=1 MAX_TOKENS=2048 in the code and ignores leftovers.
+# One live Fabric invoke per sandbox. E2E_USERS is GPU concurrency.
+# GPU util takes MAX_TOKENS on the client (default 2048). Latency omits
+# it. Hold at maxReplicas is MAX_REPLICAS_HOLD_SEC (default 180). That 3
+# minute hold is only for this short demo. You do not need it in
+# practice.
 # Super 120B hit finish_reason=length at 1024; GPU util default is 2048.
-#   INFLIGHT=4 MAX_TOKENS=2048 E2E_USERS=10 MAX_REPLICAS_HOLD_SEC=60 ./scripts/client-hermes.sh
+#   MAX_TOKENS=2048 E2E_USERS=10 MAX_REPLICAS_HOLD_SEC=180 ./scripts/client-hermes.sh
 #   E2E_USERS=10 ./scripts/client-hermes.sh
 # The DGX prints the HPA with ./scripts/get-hpa.sh -w.
 # This client does not set maxReplicas and does not print the HPA.
@@ -62,8 +64,9 @@ agent_common_export_prompt_timeout
 agent_common_export_demo_workload "${AGENT_KIND}"
 agent_common_export_client_tokens "${AGENT_KIND}"
 agent_common_export_client_inflight
-# Hermes GPU util holds 60s at maxReplicas. 180s kept eight GPUs busy
-# after Super 6b already had the chat samples. Explicit 0 skips the hold.
+# Seconds at maxReplicas before this client stops new chats. Default 180
+# (3 minutes) is only for this short demo. You do not need this hold in
+# practice. Override: MAX_REPLICAS_HOLD_SEC=60. Explicit 0 skips the hold.
 MAX_REPLICAS_HOLD_SEC="$(agent_common_resolve_max_replicas_hold_sec "${AGENT_KIND}")"
 export MAX_REPLICAS_HOLD_SEC
 export SCALE_DOWN_WAIT_LOOPS="${SCALE_DOWN_WAIT_LOOPS:-40}"
@@ -88,10 +91,12 @@ hpa_common_require_live_runtime "${NAMESPACE}" "${HPA_NAME}" "${INFERENCE_RUNTIM
 
 hpa_max="$(kubectl get hpa "${HPA_NAME}" -n "${NAMESPACE}" -o jsonpath='{.spec.maxReplicas}' 2>/dev/null || true)"
 [[ "${hpa_max}" =~ ^[1-9][0-9]*$ ]] || fail "HPA ${NAMESPACE}/${HPA_NAME} has no maxReplicas. Set the ceiling on the DGX with install-hpa.sh."
+target_pods="${E2E_TARGET_PODS:-${hpa_max}}"
+[[ "${target_pods}" =~ ^[1-9][0-9]*$ ]] || fail "E2E_TARGET_PODS must be a positive integer"
 
 echo "Client: $(agent_common_pairing_label "${AGENT_KIND}" "${INFERENCE_RUNTIME}"). ${E2E_USERS} end users → sandboxes ${E2E_USER_OFFSET} through $((E2E_USER_OFFSET + E2E_USERS - 1)) (1:1)."
-echo "inflight/user: ${INFLIGHT}  max_tokens: ${MAX_TOKENS}  HPA maxReplicas: ${hpa_max}"
-agent_common_print_load_banner "${DURATION_SEC}" "${MAX_REPLICAS_HOLD_SEC}" "${AGENT_KIND}" "${hpa_max}"
+echo "one live invoke per sandbox  max_tokens: ${MAX_TOKENS}  HPA maxReplicas: ${hpa_max}"
+agent_common_print_load_banner "${DURATION_SEC}" "${MAX_REPLICAS_HOLD_SEC}" "${AGENT_KIND}" "${target_pods}"
 
 unhealthy=0
 for ((i = E2E_USER_OFFSET; i < E2E_USER_OFFSET + E2E_USERS; i += 1)); do
@@ -107,62 +112,28 @@ for ((i = E2E_USER_OFFSET; i < E2E_USER_OFFSET + E2E_USERS; i += 1)); do
 done
 ((unhealthy == 0)) || fail "client will not send chats until every sandbox pod is Ready"
 
-# Fabric OpenClaw writes openclaw.json with no tools block, so llama3.2:3b
-# hangs on ask_user until the 290s Fabric deadline. Current Fabric 0.8.0
-# keeps the file under artifacts; older layouts used /sandbox/tmp.
+# Fabric OpenClaw hangs llama3.2:3b on ask_user unless tools are denied at
+# start. Pairing YAML sets agent.tools.enabled: []. Do not rewrite
+# tools.deny after the gateway is up: that changes requester authority
+# and the runtime becomes unavailable. timeoutSeconds and an empty
+# utilityModel do not.
 if [[ "${AGENT_KIND}" == "openclaw" ]]; then
-  echo "Pin OpenClaw tools.profile=minimal on ${E2E_USERS} sandboxes."
+  echo "Confirm OpenClaw tools were pinned at start on ${E2E_USERS} sandboxes."
   for ((i = E2E_USER_OFFSET; i < E2E_USER_OFFSET + E2E_USERS; i += 1)); do
     name="$(printf '%s%04d' "${SANDBOX_PREFIX}" "${i}")"
-    if ! kubectl exec -i -n "${V1_NAMESPACE}" "${name}" -c agent -- python3 - <<'PY'
-import glob
-import json
-import pathlib
-import sys
-
-paths = glob.glob("/sandbox/tmp/nemo-fabric-openclaw-*/openclaw.json")
-paths += glob.glob(
-    "/sandbox/artifacts/.fabric/state/nvidia.fabric.openclaw/*/fabric/openclaw.json"
-)
-if not paths:
-    print("missing Fabric OpenClaw config", file=sys.stderr)
-    raise SystemExit(1)
-path = pathlib.Path(max(paths, key=lambda p: pathlib.Path(p).stat().st_mtime))
-cfg = json.loads(path.read_text())
-tools = cfg.get("tools") if isinstance(cfg.get("tools"), dict) else {}
-# Rewriting openclaw.json while the Gateway runs can 401 the adapter token.
-# A start with tools.enabled=[] already writes deny=["*"].
-if tools.get("deny") == ["*"] or tools.get("profile") == "minimal":
-    print(f"already pinned {path}")
-    raise SystemExit(0)
-cfg["tools"] = tools
-tools["profile"] = "minimal"
-deny = tools.get("deny")
-if not isinstance(deny, list):
-    deny = []
-for tool_name in (
-    "message",
-    "cron",
-    "gateway",
-    "nodes",
-    "sessions_send",
-    "exec",
-    "process",
-    "bash",
-    "write",
-    "read",
-    "edit",
-):
-    if tool_name not in deny:
-        deny.append(tool_name)
-tools["deny"] = deny
-path.write_text(json.dumps(cfg, indent=2) + "\n")
-print(f"pinned {path}")
-PY
+    if ! kubectl exec -i -n "${V1_NAMESPACE}" "${name}" -c agent -- python3 - \
+      <"${SCRIPT_DIR}/pin-openclaw-tools.py"
     then
-      fail "could not pin OpenClaw tools on ${name}"
+      fail "OpenClaw tools were not pinned at start on ${name}"
+    fi
+    if ! kubectl exec -i -n "${V1_NAMESPACE}" "${name}" -c agent -- python3 - \
+      <"${SCRIPT_DIR}/pin-openclaw-load.py"
+    then
+      fail "OpenClaw load settings were not applied on ${name}"
     fi
   done
+  echo "Wait for OpenClaw to reload timeout and recap settings before chats."
+  sleep 8
 fi
 
 # Hermes default max_tokens is often 1024. Super 120B hit finish_reason=length
@@ -238,6 +209,11 @@ fi
 
 mkdir -p "${E2E_OUTPUT_DIR}"
 cd "${RECIPE_DIR}" || fail "cannot cd to ${RECIPE_DIR}"
+if [[ "${HPA_METRIC:-}" != "latency_avg" ]]; then
+  hpa_common_set_dcgm_peak_window 90 1 || echo "WARNING: could not set DCGM climb query (floor idle at 50%)" >&2
+  hpa_common_pause_hpa_scale_down "${NAMESPACE}" "${HPA_NAME}" \
+    || echo "WARNING: could not pause HPA scale-down during GPU-util climb" >&2
+fi
 exec python3 "${SCRIPT_DIR}/e2e-fabric-load-test.py" \
   --users "${E2E_USERS}" \
   --user-offset "${E2E_USER_OFFSET}" \
@@ -246,7 +222,7 @@ exec python3 "${SCRIPT_DIR}/e2e-fabric-load-test.py" \
   --duration "${DURATION_SEC}" \
   --inflight-per-user "${E2E_INFLIGHT_PER_USER}" \
   --inflight-start "${E2E_INFLIGHT_START_PER_USER}" \
-  --target-pods "${hpa_max}" \
+  --target-pods "${target_pods}" \
   --hold-sec "${MAX_REPLICAS_HOLD_SEC}" \
   --hpa-namespace "${NAMESPACE}" \
   --hpa-name "${HPA_NAME}" \

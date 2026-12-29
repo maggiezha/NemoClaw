@@ -23,6 +23,10 @@ fail() {
   || fail "ollama deployment name"
 [[ "$(INFERENCE_RUNTIME=nim hpa_common_metrics_proxy_deployment)" == "deepagents-nim" ]] \
   || fail "nim deployment name"
+[[ "$(NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-ollama hpa_common_metrics_proxy_deployment)" == "openclaw-ollama" ]] \
+  || fail "shared-namespace 6d ollama HPA is openclaw-ollama, not *-metrics-proxy"
+[[ "$(NAMESPACE=nemoclaw-gpu RELEASE=nemoclaw-gpu-vllm hpa_common_metrics_proxy_deployment)" == "hermes-vllm" ]] \
+  || fail "shared-namespace 6d vllm HPA is hermes-vllm, not *-metrics-proxy"
 [[ "$(RELEASE=nemoclaw-gpu-vllm hpa_common_metrics_proxy_service)" == "nemoclaw-gpu-vllm-metrics-proxy" ]] \
   || fail "vllm Service DNS stays *-metrics-proxy"
 
