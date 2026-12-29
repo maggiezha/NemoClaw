@@ -118,6 +118,10 @@ Use the linked configuration's family README and the [shared run procedure](../R
 - [sandbox-placement.yaml](../platforms/kubernetes/sandbox-placement.yaml)
 - [published-route.yaml](../platforms/openshift/published-route.yaml)
 
+## qwen2.5:7b
+
+- [noca.yaml](../features/noca.yaml)
+
 ## qwen3.5:0.8b
 
 - [explicit-policy.yaml](../features/explicit-policy.yaml)
@@ -145,10 +149,18 @@ Use the linked configuration's family README and the [shared run procedure](../R
 - [fabric-openclaw.yaml](../agents/fabric-openclaw.yaml)
 - [fabric-opencode.yaml](../agents/fabric-opencode.yaml)
 - [fabric-pi.yaml](../agents/fabric-pi.yaml)
+- [discord-hermes.yaml](../features/discord-hermes.yaml)
+- [discord-openclaw.yaml](../features/discord-openclaw.yaml)
 - [inline-inference.yaml](../features/inline-inference.yaml)
 - [multiple-models.yaml](../features/multiple-models.yaml)
 - [multiple-providers.yaml](../features/multiple-providers.yaml)
 - [multiple-sandboxes.yaml](../features/multiple-sandboxes.yaml)
+- [slack-hermes.yaml](../features/slack-hermes.yaml)
+- [slack-openclaw.yaml](../features/slack-openclaw.yaml)
+- [teams-hermes.yaml](../features/teams-hermes.yaml)
+- [teams-openclaw.yaml](../features/teams-openclaw.yaml)
+- [telegram-hermes.yaml](../features/telegram-hermes.yaml)
+- [telegram-openclaw.yaml](../features/telegram-openclaw.yaml)
 - [web-search-openclaw.yaml](../features/web-search-openclaw.yaml)
 - [web-search.yaml](../features/web-search.yaml)
 

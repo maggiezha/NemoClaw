@@ -51,7 +51,7 @@
           "slug": "from-source"
         },
         {
-          "title": "Authoring Deployment YAML With Onboarding",
+          "title": "Authoring and Launching a Deployment With Onboarding",
           "source": "docs/get-started/onboard.md",
           "slug": "onboard"
         },
@@ -124,6 +124,11 @@
           "title": "Configuring and Accessing Native Agents",
           "source": "docs/agents-inference/agents.md",
           "slug": "agents"
+        },
+        {
+          "title": "Connecting Messaging Channels",
+          "source": "docs/agents-inference/messaging.md",
+          "slug": "messaging"
         },
         {
           "title": "Accessing Agent Interfaces",

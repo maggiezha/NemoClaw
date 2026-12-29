@@ -18,6 +18,7 @@ mod identity;
 mod journey_definition;
 mod journey_state;
 mod journey_tree;
+mod managed_models;
 mod network_presets;
 mod partial_document;
 mod provider_presets;
@@ -36,7 +37,13 @@ pub use journey_state::{
     AgentImageSource, DecisionStatus, JourneyQuestion, JourneyQuestionKind, JourneyQuestionReason,
     JourneyResolution, JourneyState,
 };
-pub use network_presets::{NetworkPreset, network_presets};
+pub use managed_models::{
+    LocalOllamaModel, LocalOllamaObservation, ManagedModelEntry, ManagedServiceKind,
+    QualifiedManagedModel, managed_model_label, qualifying_models,
+};
+pub use network_presets::{
+    DEFAULT_NETWORK_TIER, NETWORK_TIERS, NetworkPreset, NetworkTier, network_presets,
+};
 pub use partial_document::{PartialAssessment, PartialDocument, PartialIssue, PartialIssueKind};
 pub use provider_presets::ProviderPreset;
 pub use target_assessment::{CompatibilityStatus, DiscoveryAssessment, assess_target};

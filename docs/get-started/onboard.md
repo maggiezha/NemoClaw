@@ -40,9 +40,16 @@ To build from a checkout, follow [Onboarding From Source](from-source.md) on App
    A release or release candidate CLI selects the harness's image from its release, so onboarding does not ask for an image.
    To change the image, choose another harness, or name the image for that harness in your template.
 4. Answer the remaining questions. Each screen lists its keys: **Enter** accepts suggested text, **Tab** copies it for editing, and **Ctrl+O** omits an optional answer.
+   On menus with nine or fewer entries, press **1**–**9** to choose an entry and continue (or toggle it in a checklist).
+   On longer single-choice menus, press **/** to filter choices by text and **Esc** to close the filter.
+   When typing an answer, **Left Arrow** moves the cursor through your text (with nothing typed, it goes back); press **Shift+Tab** or **Alt+Left Arrow** to return to the previous question while typing.
    As an alternative, press **Ctrl+D** after harness selection to try the remaining suggestions. If onboarding cannot confirm them, it explains why and leaves the remaining questions open.
    Ctrl+D confirms the image only when the image is already on the engine, and a release image usually is not pulled yet.
-   **Esc** exits without saving.
+   While you type a custom answer, **Esc** leaves the text field.
+   Before you answer anything, **Esc** quits when no filter is open. After you answer a question, **Esc** asks you to confirm first. Either way, onboarding exits without saving and says that nothing was saved.
+
+Set `REDUCED_MOTION` or `CI` to a non-empty value other than `0` or `false` to disable TUI animations.
+Set `NO_COLOR` to any non-empty value to disable terminal colors and inline terminal logo graphics; an empty `NO_COLOR` behaves like unset.
 
 ## Using Express on DGX Spark and DGX Station
 
@@ -57,7 +64,7 @@ Onboarding offers Express when all of the following are true:
 - `nvidia-smi` shows exactly one GPU of the platform's family: a GB10 on DGX Spark, or a GB300 on DGX Station.
 - That GPU and the host meet the platform's [hardware profile](../agents-inference/models.md#choosing-a-hardware-profile), including the driver version and, on DGX Spark, host memory.
 
-On a DGX Spark or DGX Station that doesn't qualify, the welcome screen names the check that failed, and onboarding continues with the guided questions.
+On a DGX Spark or DGX Station that doesn't qualify, the welcome screen names the check that failed, and onboarding continues step by step.
 
 1. Start onboarding without a template.
 
@@ -65,20 +72,38 @@ On a DGX Spark or DGX Station that doesn't qualify, the welcome screen names the
    nemoclaw onboard --output my-deployment.yaml
    ```
 
-2. On the welcome screen, press **Enter** for Express, or **G** for the guided questions.
-3. If the Docker engine holds more than one OpenClaw or vLLM runtime image, choose one. Onboarding selects a sole image itself, or the release's image when the engine has none.
+2. On the welcome screen, press **Enter** for Express, or **G** to choose step by step.
+3. Choose an image if prompted. On a release or release candidate CLI, onboarding selects the release's OpenClaw image when the release lists exactly one. For the vLLM runtime image, or for OpenClaw on a non-release build, onboarding selects a sole matching image on the Docker engine, asks you to choose when the engine holds several, or falls back to the release's vLLM runtime image when the engine holds none.
 4. Review the summary and press **Enter** to save.
 
-The saved file targets the Docker engine that answered and leaves ports and the gateway network at their defaults.
+The saved file targets the Docker engine that answered, leaves ports and the gateway network at their defaults, and adds the [Balanced network tier](#choosing-a-network-tier).
 On a DGX Station that also shows a display GPU, the file selects the GB300 by UUID in the model service's `container.gpuDevices`, so it is specific to that machine.
 The first apply downloads the model weights before the agent starts.
 To skip the offer, run `nemoclaw onboard --no-express`; to start Express without the offer, or learn why the machine doesn't qualify, run `nemoclaw onboard --express`.
+
+## Choosing a Network Tier
+
+For OpenClaw and Hermes, onboarding first asks for a network tier, which picks the presets the checklist starts with:
+
+| Tier | Starting presets |
+|---|---|
+| Restricted | None; adds no access beyond what the template supplies |
+| Balanced (default) | `npm`, `pypi`, `huggingface`, `brave` |
+| Custom | None; choose each preset on the next step |
+
+The tier only fills in the checklist. Review names the tier while the checklist still holds its presets. The saved file holds the resulting grants and no tier name, so editing grants later works the same whichever tier you chose.
+When the template already supplies grants, the suggested tier is Custom so its access is kept as is, and a tier never adds a preset whose grant name the template already uses.
+
+Restricted and Balanced match the NemoClaw v0 tiers of the same names, except that Balanced leaves out Homebrew, which the v1 images do not include.
+The Open tier is not offered yet, because its presets exceed the policy size limit described below.
+NemoClaw v0's Personal tier needs an OpenShell change to allow any public host, and messaging access is set up with messaging channels.
+Express onboarding applies Balanced without asking, as NemoClaw v0's non-interactive onboarding did; run `nemoclaw onboard --no-express` to choose another tier.
 
 ## Selecting Network Presets
 
 For OpenClaw and Hermes, the network checklist offers `github`, `npm`, `pypi`, `huggingface`, `brave`, `weather`, and `public-reference`.
 Use **Up/Down** to move, **Space** to toggle selections, and **Enter** to continue.
-All presets start unchecked. Leaving them unchecked preserves the existing access.
+The checklist starts with the chosen tier's presets checked. Leaving all presets unchecked preserves the existing access.
 The Brave preset permits network access; it does not configure search or credentials.
 
 Large selections can currently fail during apply because NemoClaw stores the policy input in an OpenShell annotation with an 8,192-byte value limit.
@@ -89,7 +114,7 @@ If apply fails, it can retain deployment resources; follow [deployment recovery]
 
 Each selection writes two ordinary named grants: `<preset>` for the agent and `<preset>-tools` for the preset's command line tools.
 Both grants use the same endpoint restrictions.
-Review lists the grants in the **Network** row, and export retains them.
+Review lists the grants in the **Internet** row, and export retains them.
 The executable paths match the shipped OpenClaw and Hermes images; review them before switching to an image with a different layout.
 
 Supplied grants are preserved. If either generated grant name already exists, including in `grantRefs`, that preset is unavailable; rename the supplied grant or edit network access manually.
@@ -102,6 +127,7 @@ Templates with an explicit policy or `policyRef`, and gateways whose policy is m
 Onboarding checks responding Docker and Podman engines, the selected image and its harness metadata, and the selected route's model catalog.
 For a managed gateway, it also checks engine prerequisites.
 These reads do not change the target.
+Without a template, when another deployment or program already holds the gateway's default port, 17681, on this machine, onboarding sets the managed gateway's `port` to the first free port above it, so a second deployment's first plan doesn't fail on the port.
 If a template uses an external Docker or Podman gateway, specify the image inspection engine in `spec.gateway.target.docker.engine` or `spec.gateway.target.podman.engine`.
 Without it, onboarding cannot verify the image on the selected engine.
 
@@ -111,7 +137,8 @@ Onboarding asks for the image when the CLI is not a release build, when the pins
 The question offers the template's own image for the harness and the engine's images that install the harness. When it has no images to offer, it accepts a typed digest.
 A release image has not been pulled or validated on your engine. Apply can pull the digest and check it.
 
-For a managed vLLM, Ollama, llama.cpp, or NIM service on a managed Docker gateway, onboarding also lists the engine's [runtime images](../build-deploy/build.md#building-a-runtime-image) for that service, newest first, by their `org.nemoclaw.backend` label and repository digest.
+For a managed vLLM, Ollama, Ollama proxy (`ollamaProxy`), llama.cpp, or NIM service on a managed Docker gateway, onboarding also lists the engine's [runtime images](../build-deploy/build.md#building-a-runtime-image) for that service, newest first, by their `org.nemoclaw.backend` label and repository digest.
+On a Linux host with a managed Docker gateway, guided onboarding also offers **Managed vLLM (local GPU)** and **Managed Ollama (local GPU)** in the provider menu when the host's GPU and memory match a qualified catalog entry, and **Reuse local Ollama (existing daemon)** when a local loopback Ollama daemon reports installed models on `/api/tags`.
 An image is listed only if it also carries the labels the service requires, such as the bearer authentication labels for a service with `authentication`. When the engine holds images it cannot list, the question says why.
 When the engine holds none, a release or release candidate CLI offers the release's runtime image from `version-pins.json`.
 If the template already names a non-placeholder image digest, onboarding keeps it as the default choice; otherwise it selects a sole image, unless the engine holds images it cannot list, and names it on the next question, where pressing **Left Arrow** returns to the image menu and **Type another image** lets you enter a custom digest.
@@ -128,13 +155,13 @@ The file names credential variables, not values.
    If an image that onboarding selected conflicts with the configuration, onboarding asks for another image. If you chose the image, the conflict stays in review.
 2. Press **Left Arrow** to return to the questions if an answer needs to change.
 3. Correct any answer that caused a conflict.
-4. Press **Tab** on the review screen to show the complete YAML under **Configuration file**.
+4. Press **Tab** on the review screen to expand **Show YAML** and see the complete file.
 5. Inspect the YAML.
-   Onboarding can omit settings that the deployment uses by default, such as the network tier.
+   Onboarding can omit settings that the deployment uses by default, such as `network.tier: isolated`.
    The summary describes the resulting default network access.
 6. Press **Enter** on the review screen to save.
-   - By default, onboarding runs `plan` against the saved file, shows a concise summary of what will start, and asks before running `apply`.
-   - Confirming runs `apply`, prompts with hidden terminal input for any credentials missing from the environment, prints interactive access commands (terminal UI, dashboard, and sandbox shell), and offers to open the terminal UI or start a foreground dashboard port forward.
+   - By default, onboarding runs `plan` against the saved file, shows a concise summary of what will start, and asks `Launch NAME now? [y/N]` before running `apply`.
+   - Confirming runs `apply` and prompts with hidden terminal input for any credentials missing from the environment. The prompt shows where to get the key when the provider has a key page, and asks again on an empty answer. Onboarding then prints interactive access commands (terminal UI, dashboard, and sandbox shell), and offers to open the terminal UI or start a foreground dashboard port forward.
    - Declining keeps the saved YAML and prints the `nemoclaw apply` command for later.
    - If `plan` or `apply` fails or is interrupted after saving, the YAML stays on disk, the output names the saved file and retry command, and `nemoclaw diagnostics` captures the failed setup.
    - Pass `--write-only` to save the YAML and exit without running `plan` or `apply`, and pass `--verbose` to show full `plan` and `apply` resource details.
