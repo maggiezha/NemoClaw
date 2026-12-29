@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use nemoclaw_authoring::{JourneyQuestion, JourneyQuestionKind, ProviderPreset};
+use nemoclaw_authoring::{
+    JourneyQuestion, JourneyQuestionKind, ManagedServiceKind, ProviderPreset, managed_model_label,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -120,6 +122,13 @@ pub(super) fn description(question: &JourneyQuestion) -> Option<String> {
             nemoclaw_sdk::documentation_url(nemoclaw_authoring::BUILD_AGENT_IMAGES),
         ));
     }
+    // A model question with no suggestions, as for an endpoint without a
+    // catalog, can only take a typed ID.
+    if keys(question.id())[1] == "/spec/sandboxes/*/agent/inference/routes/*/overrides/model"
+        && question.choices().is_empty()
+    {
+        return Some("Enter a model ID that your provider serves.".into());
+    }
     question_text(question.id())
         .and_then(|text| text.description.clone())
         .or_else(|| question.description().map(str::to_owned))
@@ -135,8 +144,19 @@ pub(super) fn choice(question: &JourneyQuestion, value: &Value) -> String {
         .or_else(|| {
             (question.id() == "inference:preset")
                 .then(|| {
-                    ProviderPreset::from_id(value.as_str()?).map(|preset| preset.label().to_owned())
+                    let id = value.as_str()?;
+                    ProviderPreset::from_id(id)
+                        .map(|preset| preset.label().to_owned())
+                        .or_else(|| {
+                            ManagedServiceKind::from_preset_id(id)
+                                .map(|kind| kind.label().to_owned())
+                        })
                 })
+                .flatten()
+        })
+        .or_else(|| {
+            (question.id() == "inference:managed_model")
+                .then(|| managed_model_label(value.as_str()?).map(str::to_owned))
                 .flatten()
         })
         .unwrap_or_else(|| display_value(value))

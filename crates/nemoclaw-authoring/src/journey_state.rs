@@ -13,19 +13,22 @@ use nemoclaw_sdk::discovery::{
     AgentImagesRequest, DiscoveryObservations, DiscoveryRequest, ObservationStatus,
     RuntimeImagesRequest,
 };
+use nemoclaw_sdk::hardware_discovery::HardwareObservation;
 use nemoclaw_sdk::inference_discovery::AuthenticationStatus;
 use nemoclaw_sdk::json_schema::schema_accepts;
 use serde_json::{Map, Value};
 
 use crate::{
-    Capabilities, CompatibilityStatus, Diagnostics, DiscoveryAssessment, PartialAssessment,
-    PartialDocument, PartialIssueKind, ProviderPreset,
+    Capabilities, CompatibilityStatus, Diagnostics, DiscoveryAssessment, LocalOllamaObservation,
+    ManagedServiceKind, PartialAssessment, PartialDocument, PartialIssueKind, ProviderPreset,
     diagnostics::diagnostic,
     identity::new_deployment_uid,
     journey_definition::{
-        INFERENCE_PRESET, JourneyDefinition, JourneyScope, NAME, NETWORK_PRESETS, adapter_field,
-        adapter_schema, harness_question, is_harness_question, native_field, sandbox_path,
+        INFERENCE_PRESET, JourneyDefinition, JourneyScope, MANAGED_MODEL, NAME, NETWORK_PRESETS,
+        NETWORK_TIER, adapter_field, adapter_schema, harness_question, is_harness_question,
+        native_field, sandbox_path,
     },
+    managed_models::{ManagedModelChoice, qualifying_models},
     sdk_schema::{
         finite_choices, sdk_discriminator, sdk_exclusive_required_fields, sdk_field_possible,
         sdk_field_schema, sdk_field_schema_for, sdk_selected_branch, sdk_variant_choice,
@@ -72,14 +75,36 @@ pub enum AgentImageSource {
 enum QuestionTarget {
     DeploymentName,
     NetworkPresets,
+    NetworkTier,
     Harness,
-    SdkField { path: String, role: SdkFieldRole },
-    StructuralForm { path: String },
-    RouteSelection { routes: Vec<(String, usize)> },
-    InferencePreset { route: usize },
-    AdapterSetting { adapter: String, pointer: String },
-    WorkflowSetting { pointer: String },
-    ModelSetting { route: usize, pointer: String },
+    SdkField {
+        path: String,
+        role: SdkFieldRole,
+    },
+    StructuralForm {
+        path: String,
+    },
+    RouteSelection {
+        routes: Vec<(String, usize)>,
+    },
+    InferencePreset {
+        route: usize,
+    },
+    ManagedModel {
+        route: usize,
+        kind: ManagedServiceKind,
+    },
+    AdapterSetting {
+        adapter: String,
+        pointer: String,
+    },
+    WorkflowSetting {
+        pointer: String,
+    },
+    ModelSetting {
+        route: usize,
+        pointer: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +332,10 @@ pub struct JourneyState {
     /// This machine's engines that answered, in the order they were asked;
     /// `None` until the machine has been asked.
     answered_engines: Option<Vec<DiscoveryRequest>>,
+    /// Observed host hardware for qualifying managed local vLLM/Ollama choices.
+    local_hardware: Option<HardwareObservation>,
+    /// Discovered local loopback Ollama daemon models for `ollamaProxy` reuse.
+    local_ollama: Option<LocalOllamaObservation>,
 }
 
 impl JourneyState {
@@ -326,6 +355,8 @@ impl JourneyState {
             decisions: DecisionRecord::default(),
             position: JourneyPosition::new(selected_route),
             answered_engines: None,
+            local_hardware: None,
+            local_ollama: None,
         })
     }
 
@@ -349,6 +380,26 @@ impl JourneyState {
                 .cloned()
                 .collect(),
         );
+    }
+
+    /// Record this host's observed hardware so guided onboarding can offer
+    /// qualified managed vLLM and Ollama setups for it.
+    pub fn use_local_hardware(&mut self, observation: HardwareObservation) {
+        self.local_hardware = Some(observation);
+    }
+
+    /// Record models reported by a local loopback Ollama daemon's `/api/tags`
+    /// API so guided onboarding can offer reusing it through `ollamaProxy`.
+    pub fn use_local_ollama(&mut self, observation: LocalOllamaObservation) {
+        self.local_ollama = Some(observation);
+    }
+
+    /// Give the managed gateway `port` whenever its local target names none,
+    /// because this machine already uses the default port. A runtime chosen
+    /// later takes the same port.
+    pub fn use_gateway_port(&mut self, port: u16) -> Result<(), Diagnostics> {
+        self.authored.gateway_port = Some(port);
+        self.authored.sync_gateway_port()
     }
 
     /// For the question with ID `question`, when it asks for a sandbox's
@@ -459,10 +510,14 @@ impl JourneyState {
             decisions,
             position,
             answered_engines,
+            local_hardware,
+            local_ollama,
         } = self;
         *decisions == other.decisions
             && *position == other.position
             && *answered_engines == other.answered_engines
+            && *local_hardware == other.local_hardware
+            && *local_ollama == other.local_ollama
             && *authored == other.authored
             && *definition == other.definition
     }
@@ -485,6 +540,7 @@ pub(crate) fn runtime_backend(kind: &str) -> Option<&'static str> {
     match kind {
         "vllm" => Some("vllm"),
         "ollama" => Some("ollama"),
+        "ollamaProxy" => Some("ollama-proxy"),
         "llamaCpp" => Some("llama-cpp"),
         "nim" => Some("nim"),
         _ => None,

@@ -68,6 +68,8 @@ pub(super) struct QuestionResolver<'a> {
     pub(super) position: &'a JourneyPosition,
     /// This machine's engines that answered; `None` until it was asked.
     pub(super) answered_engines: Option<&'a [DiscoveryRequest]>,
+    pub(super) local_hardware: Option<&'a HardwareObservation>,
+    pub(super) local_ollama: Option<&'a LocalOllamaObservation>,
     capabilities: &'a Capabilities,
 }
 
@@ -81,6 +83,8 @@ impl<'a> QuestionResolver<'a> {
             decisions: &state.decisions,
             position: &state.position,
             answered_engines: state.answered_engines.as_deref(),
+            local_hardware: state.local_hardware.as_ref(),
+            local_ollama: state.local_ollama.as_ref(),
             capabilities,
         }
     }
@@ -135,6 +139,7 @@ impl<'a> QuestionResolver<'a> {
                 if let Some(note) = self.network_presets_note() {
                     information.push(note);
                 }
+                information.extend(self.loopback_endpoint_note());
                 information
             },
             unverified: work.unverified,
