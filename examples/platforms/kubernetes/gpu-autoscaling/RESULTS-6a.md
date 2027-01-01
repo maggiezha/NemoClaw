@@ -5,7 +5,7 @@
 
 # OpenClaw + Ollama results
 
-One GPU-utilization 6a run on 23 December 2026 on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
+One GPU-utilization 6a run on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
 Previous pairing sandboxes and unused GPU Helm releases were uninstalled first, so this pairing started with a free node.
 
 Helm release `nemoclaw-gpu-ollama` only. Five OpenClaw sandboxes in `nemoclaw-v1-gpu-autoscaling-openclaw`.

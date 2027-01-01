@@ -5,7 +5,7 @@
 
 # Mixed OpenClaw and Hermes results
 
-One GPU-utilization 6d run on 23 December 2026 on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
+One GPU-utilization 6d run on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
 Previous pairing sandboxes and unused GPU Helm releases were uninstalled first.
 Helm releases `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm` shared namespace `nemoclaw-gpu`.
 
