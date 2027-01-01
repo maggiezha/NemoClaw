@@ -12,8 +12,6 @@
 | Harness | OpenClaw, Hermes, or Deep Agents |
 | OpenShell | 0.1.12 |
 
-This is a complete NemoClaw v1 example. Use it for exclusive 6a-6c and mixed 6d GPU autoscaling on Agent Configs so you do not need the NemoClaw v0 GPU-autoscaling recipe. The earlier in-tree example remains at [gpu-autoscaling](../gpu-autoscaling/README.md).
-
 This experimental example runs AI agents inside CPU-only OpenShell sandboxes, one sandbox per end user, while Kubernetes HPA scales GPU inference from **1** to **N** replicas as demand changes. It can run on-prem or in the cloud. The agents are **OpenClaw**, **Hermes**, or **Deep Agents**. GPU inference is the primary compute bottleneck, so HPA adds replicas during traffic spikes and releases idle GPUs when demand falls.
 
 Supported GPU inference runtimes are `ollama`, `vllm`, and `nim`. E2E pairings:
