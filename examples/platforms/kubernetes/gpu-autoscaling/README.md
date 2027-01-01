@@ -19,7 +19,7 @@ Supported GPU inference runtimes are `ollama`, `vllm`, and `nim`. E2E pairings:
 - **6a** OpenClaw + Ollama
 - **6b** Hermes + vLLM
 - **6c** Deep Agents + NIM
-- **6d** OpenClaw and Hermes on two GPU runtimes
+- **6d** OpenClaw + Ollama and Hermes + vLLM
 
 The default chart uses one GPU per replica. Nemotron Super and Ultra use more than one GPU per replica; refer to [7. Large models across GPUs](#7-large-models-across-gpus).
 

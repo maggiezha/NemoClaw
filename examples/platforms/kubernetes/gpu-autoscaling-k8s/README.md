@@ -12,8 +12,6 @@
 | Harness | OpenClaw, Hermes, or Deep Agents |
 | OpenShell | 0.1.12 |
 
-This is a complete NemoClaw v1 example. Use it for exclusive 6a-6c and mixed 6d GPU autoscaling on Agent Configs so you do not need the NemoClaw v0 GPU-autoscaling recipe. The earlier in-tree example remains at [gpu-autoscaling](../gpu-autoscaling/README.md).
-
 This experimental example runs AI agents inside CPU-only OpenShell sandboxes, one sandbox per end user, while Kubernetes HPA scales GPU inference from **1** to **N** replicas as demand changes. It can run on-prem or in the cloud. The agents are **OpenClaw**, **Hermes**, or **Deep Agents**. GPU inference is the primary compute bottleneck, so HPA adds replicas during traffic spikes and releases idle GPUs when demand falls.
 
 Supported GPU inference runtimes are `ollama`, `vllm`, and `nim`. E2E pairings:
@@ -21,13 +19,13 @@ Supported GPU inference runtimes are `ollama`, `vllm`, and `nim`. E2E pairings:
 - **6a** OpenClaw + Ollama
 - **6b** Hermes + vLLM
 - **6c** Deep Agents + NIM
-- **6d** OpenClaw and Hermes on two GPU runtimes
+- **6d** OpenClaw + Ollama and Hermes + vLLM
 
 The default chart uses one GPU per replica. Nemotron Super and Ultra use more than one GPU per replica; refer to [7. Large models across GPUs](#7-large-models-across-gpus).
 
 `nemoclaw apply` creates the gateway and sandboxes. The Helm chart in this directory serves inference. Pairing files in this directory ([openclaw-ollama.yaml](openclaw-ollama.yaml), [hermes-vllm.yaml](hermes-vllm.yaml), [deepagents-nim.yaml](deepagents-nim.yaml), [two-runtimes.yaml](two-runtimes.yaml)) are the NemoClaw Agent Configs. Stay in `examples/platforms/kubernetes/gpu-autoscaling-k8s` for every `./scripts/...` command.
 
-Kubernetes HPA scales those inference pods using a Pods **AverageValue** metric (average across Ready pods). Example metrics: **GPU utilization** (target **40%**) and **LLM latency** (target **3000 ms**). `./scripts/set-hpa-metric.sh` switches the metric without changing the runtime or the sandboxes. Replica count is not GPU work: HPA can reach **8 Ready** while most GPUs stay idle. Refer to [Envoy LeastRequest for Busy GPUs](#envoy-leastrequest-for-busy-gpus).
+Kubernetes HPA scales those inference pods using a Pods **AverageValue** metric (average across Ready pods). Example metrics: **GPU utilization** (target **40%**) and **LLM latency** (target **3000 ms**). `./scripts/set-hpa-metric.sh` switches the metric without changing the runtime or the sandboxes. Set `ENABLE_ENVOY_LB=1` so the Envoy load balancer distributes work across every Ready GPU.
 
 This checkout has no published Fabric agent images ([#12638](https://github.com/NVIDIA/NemoClaw/issues/12638)). Build the CLI bundle and the agent images here. NemoClaw does not place NIM ([#12649](https://github.com/NVIDIA/NemoClaw/issues/12649)); this chart does, with `INFERENCE_RUNTIME=nim`.
 
@@ -37,9 +35,7 @@ Queries from end users go to the agents running in the sandboxes. One end user, 
 
 ### Envoy LeastRequest for Busy GPUs
 
-HPA reaching **8 Ready replicas** is not the same as **8 busy GPUs**. Raising `maxReplicas` only creates pods. Those extra GPUs stay at 0% UTIL unless each new Chat Completions request can land on any Ready replica. The success check for this example is every Ready GPU showing non-zero UTIL (and a published LATENCY when that metric is in use).
-
-The documented path that keeps those GPUs busy is **`ENABLE_ENVOY_LB=1`**: Envoy LeastRequest with `maxRequestsPerConnection: 1`, not a larger replica ceiling. That is the installer default. `render-sandboxes.sh` for 6a, 6b, and 6c then points `spec.inferenceProviders` at that Envoy dataplane. Fabric still uses `provider: openai` and `api: openai-completions` on a cluster URL. It does not use `inference.local`. Fabric conversation state stays in the CPU sandbox. Routing the next completion onto another GPU does not drop chat history. That GPU only loses the previous KV cache and prefills again.
+Set `ENABLE_ENVOY_LB=1` so the Envoy load balancer distributes Chat Completions across every Ready GPU. That is the installer default. `ENABLE_ENVOY_LB=0` skips Envoy.
 
 ```text
 CPU sandbox (OpenClaw, Hermes, or Deep Agents)
@@ -48,10 +44,10 @@ CPU sandbox (OpenClaw, Hermes, or Deep Agents)
   → any Ready GPU pod (metrics-proxy plus ollama, vllm, or nim)
 ```
 
-| `ENABLE_ENVOY_LB` | Inference path | Result at 8 Ready replicas |
+| `ENABLE_ENVOY_LB` | Inference path | Result |
 | --- | --- | --- |
-| `1` | Envoy LeastRequest, `maxRequestsPerConnection: 1` | Documented path. When Chat Completions succeed, new requests occupy idle GPUs, so UTIL can be non-zero on every Ready GPU. |
-| `0` | metrics-proxy ClusterIP with HTTP keep-alive | Skips Envoy. Chats stay on the first backends. Extra GPUs often stay at 0% UTIL. |
+| `1` | Envoy LeastRequest | Distributes work across every Ready GPU |
+| `0` | metrics-proxy ClusterIP | Extra Ready GPUs can stay idle |
 
 The OpenShell HTTPRoute is hostname-unrestricted on ClusterIP port 80 so the sandbox can inject `Authorization: Bearer`. `maxRequestsPerConnection: 1` is required on the Envoy path. Without it, OpenClaw HTTP keep-alive stays on the first GPU and later HPA pods sit at 0% UTIL even when Envoy is installed.
 

@@ -5,7 +5,7 @@
 
 # Mixed OpenClaw and Hermes results
 
-One GPU-utilization 6d run on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
+One GPU-utilization 6d run on an NVIDIA DGX B200 with eight allocatable GPUs.
 Previous pairing sandboxes and unused GPU Helm releases were uninstalled first.
 Helm releases `nemoclaw-gpu-ollama` and `nemoclaw-gpu-vllm` shared namespace `nemoclaw-gpu`.
 
@@ -51,8 +51,8 @@ openclaw-ollama-qtwz6    2/2     Running     0%         ?        ?        3m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       hermes-vllm-7p8m5
-GPU 3  dgx-19       0%       openclaw-ollama-qtwz6
+GPU 0  node       0%       hermes-vllm-7p8m5
+GPU 3  node       0%       openclaw-ollama-qtwz6
 
 NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/hermes-vllm       1/1     1            1           2m45s
@@ -88,14 +88,14 @@ openclaw-ollama-szbzc    2/2     Running     0%         ?        ?        24s
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       hermes-vllm-7p8m5
-GPU 1  dgx-19       0%       hermes-vllm-cqqld
-GPU 2  dgx-19       0%       hermes-vllm-p44k5
-GPU 3  dgx-19       98%      openclaw-ollama-qtwz6
-GPU 4  dgx-19       1%       openclaw-ollama-pjbjf
-GPU 5  dgx-19       0%       hermes-vllm-rrgvf
-GPU 6  dgx-19       0%       hermes-vllm-sb7qv
-GPU 7  dgx-19       0%       openclaw-ollama-szbzc
+GPU 0  node       0%       hermes-vllm-7p8m5
+GPU 1  node       0%       hermes-vllm-cqqld
+GPU 2  node       0%       hermes-vllm-p44k5
+GPU 3  node       98%      openclaw-ollama-qtwz6
+GPU 4  node       1%       openclaw-ollama-pjbjf
+GPU 5  node       0%       hermes-vllm-rrgvf
+GPU 6  node       0%       hermes-vllm-sb7qv
+GPU 7  node       0%       openclaw-ollama-szbzc
 
 NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/hermes-vllm       5/5     5            5           6m29s
@@ -132,9 +132,9 @@ openclaw-ollama-xflm8    2/2     Running     0%         0        0/s      1m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 1  dgx-19       0%       hermes-vllm-cqqld
-GPU 3  dgx-19       0%       openclaw-ollama-xflm8
-GPU 4  dgx-19       0%       openclaw-ollama-pjbjf
+GPU 1  node       0%       hermes-vllm-cqqld
+GPU 3  node       0%       openclaw-ollama-xflm8
+GPU 4  node       0%       openclaw-ollama-pjbjf
 
 NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/hermes-vllm       1/1     1            1           37m

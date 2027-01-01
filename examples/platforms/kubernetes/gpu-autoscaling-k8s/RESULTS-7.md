@@ -5,13 +5,9 @@
 
 # Large models across GPUs results
 
-Two sequential 6b Hermes + vLLM runs on one NVIDIA DGX B200 (`dgx-19`, eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
-Ten Hermes sandboxes (`user-0000` through `user-0009`) in `nemoclaw-v1-gpu-autoscaling` were already Running from a prior 6b apply.
-Each run `eval`'d [`scale-across-gpus.sh`](scripts/scale-across-gpus.sh) for that named model, then `install-hpa.sh` wrote `GPU_PER_POD` onto the vLLM pod GPU request and `MAX_REPLICAS` onto HPA `spec.maxReplicas`.
-The GPU-utilization client (`client-hermes.sh`) sent chats until every max replica was Ready, held 60 s, and waited for scale-down to one replica.
-
 | | Super 120B BF16 | Ultra 550B NVFP4 |
 | --- | --- | --- |
+| Model | `nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-BF16` | `nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-NVFP4` |
 | Overlay | [`values-vllm-nemotron-3-super-bf16.yaml`](values-vllm-nemotron-3-super-bf16.yaml) | [`values-vllm-nemotron-3-ultra-nvfp4.yaml`](values-vllm-nemotron-3-ultra-nvfp4.yaml) |
 | Calculator | `--model super --gpu-type b200 --node-gpus 8` → TP=2, `MAX_REPLICAS=4` | `--model ultra --gpu-type b200 --node-gpus 8` → TP=4, `MAX_REPLICAS=2` |
 | Live pod | 2 GPUs, `--tensor-parallel-size 2`, no `--enable-expert-parallel` | 4 GPUs, `--tensor-parallel-size 4`, `--enable-expert-parallel` |
@@ -27,7 +23,7 @@ The CSV does not record Ready count. HPA `currentReplicas` can count a pod that 
 Reply tokens are estimated from reply length (about 4 characters per token), not reported by vLLM.
 `local.env` had `MAX_REPLICAS=8`. The calculator exports won, so HPA `spec.maxReplicas` was four for Super and two for Ultra.
 
-## Super HPA timeline
+## Super HPA timeline (Nemotron 3 Super 120B BF16)
 
 UTC timestamps from `e2e-results/hermes-super/hpa_10users.csv`. Rows are the first sample at each `(currentReplicas, desiredReplicas)` pair.
 
@@ -62,11 +58,11 @@ NAME                                              REFERENCE                TARGE
 horizontalpodautoscaler.autoscaling/hermes-vllm   Deployment/hermes-vllm   77500m/40   1         4         4          7m11s
 ```
 
-`77500m` is 77.5% GPU utilization against the 40% target. Four pods were `2/2 Running` on `dgx-19`. The node allocated eight GPUs.
+`77500m` is 77.5% GPU utilization against the 40% target. Four pods were `2/2 Running`. The DGX B200 allocated eight GPUs.
 
 The client printed that HPA wanted four replicas while three were Ready, then that four replicas were Ready, held 60 s, and returned to one replica.
 
-## Ultra HPA timeline
+## Ultra HPA timeline (Nemotron 3 Ultra 550B NVFP4)
 
 UTC timestamps from `e2e-results/hermes-ultra/hpa_10users.csv`. Rows are the first sample at each `(currentReplicas, desiredReplicas)` pair.
 
@@ -88,7 +84,7 @@ NAME                                              REFERENCE                TARGE
 horizontalpodautoscaler.autoscaling/hermes-vllm   Deployment/hermes-vllm   100/40    1         2         2          17m
 ```
 
-Two pods were `2/2 Running` on `dgx-19`. The node allocated eight GPUs. GPU utilization was 100% against the 40% target.
+Two pods were `2/2 Running`. The DGX B200 allocated eight GPUs. GPU utilization was 100% against the 40% target.
 
 The client printed that HPA wanted two replicas while one was Ready, then that two replicas were Ready, held 60 s, and returned to one replica.
 
