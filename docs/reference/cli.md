@@ -213,6 +213,7 @@ Each option applies to the commands in its scope:
 | `--write-only` | `onboard` | Save deployment YAML without loading a bundle, touching `--state-dir`, or running `plan` or `apply`. |
 | `--output FORMAT`, `-o FORMAT` | `plan`, `apply`, `destroy` | Select `text` (default) or `json`, including destroy previews. |
 | `--non-interactive` | `plan`, `apply` | Resolve credentials from `NAME` or the file that `NAME_FILE` names. Fail instead of prompting for unresolved required references. |
+| `--discard-sandbox-files` | `plan`, `apply` | Let a new image replace a sandbox whose `/sandbox/workspace` and `/sandbox/artifacts` aren't on volumes the new sandbox mounts again, deleting its files and conversations or starting it without them. Without it, plan and apply refuse that replacement before changing anything; see [upgrading agent images](../build-deploy/state.md#upgrading-agent-images). |
 | `--destroy` | `plan` | Preview destroy. Cannot be combined with a YAML input. |
 | `--help`, `-h` | CLI and subcommands | Display help. |
 | `--version`, `-V` | CLI | Display the CLI version. |
@@ -332,11 +333,13 @@ Diagnostics identify the operation, cause, and confirmed retention where availab
 They do not imply rollback or cleanup when resource state is unknown.
 Short protected values cause child error details and resource and download progress to be withheld.
 Refer to [diagnostic disclosure](../security/security.md#diagnostic-disclosure).
-On Unix, SIGINT and SIGTERM cancel ongoing work, including credential prompts.
+On Unix, SIGINT, SIGTERM, and SIGHUP cancel ongoing work, including credential prompts.
+A terminal that closes, such as when an SSH session drops, sends SIGHUP.
 During an apply or destroy, the first signal stops OpenTofu from starting further resource operations.
 The command waits until those in progress finish and the state records them, which takes as long as the slowest of them, such as a Helm install that waits for its gateway.
-A second signal stops OpenTofu immediately.
+A second SIGINT or SIGTERM stops OpenTofu immediately; a repeated SIGHUP doesn't.
 A resource that it was creating can then be missing from the state.
+A command started with SIGHUP ignored, as `nohup` does, keeps running after its terminal closes.
 Interruption preserves the recorded recovery boundary.
 Follow [recovery](../build-deploy/usage.md#updates-and-recovery) before retrying.
 The CLI exits with one of these codes:
