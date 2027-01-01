@@ -1443,9 +1443,10 @@ fn helm_chart_files_are_not_onboarding_journeys() {
         !generated.contains("templates/deployment.yaml"),
         "Helm templates must not become onboarding journeys"
     );
-    assert!(generated.contains("platforms/kubernetes/gpu-autoscaling/hermes-vllm.yaml"));
     assert!(generated.contains("platforms/kubernetes/gpu-autoscaling/openclaw-ollama.yaml"));
-    assert!(generated.contains("platforms/kubernetes/gpu-autoscaling/deepagents-nim.yaml"));
+    assert!(generated.contains("platforms/kubernetes/gpu-autoscaling-k8s/hermes-vllm.yaml"));
+    assert!(generated.contains("platforms/kubernetes/gpu-autoscaling-k8s/openclaw-ollama.yaml"));
+    assert!(generated.contains("platforms/kubernetes/gpu-autoscaling-k8s/deepagents-nim.yaml"));
     assert!(
         !generated.contains("gpu-autoscaling/hermes-nim.yaml"),
         "Hermes uses the vLLM pairing file"
