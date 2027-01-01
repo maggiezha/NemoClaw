@@ -5,7 +5,7 @@
 
 # OpenClaw + Ollama results
 
-One GPU-utilization 6a run on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
+One GPU-utilization 6a run on an NVIDIA DGX B200 with eight allocatable GPUs.
 Previous pairing sandboxes and unused GPU Helm releases were uninstalled first, so this pairing started with a free node.
 
 Helm release `nemoclaw-gpu-ollama` only. Five OpenClaw sandboxes in `nemoclaw-v1-gpu-autoscaling-openclaw`.
@@ -48,7 +48,7 @@ openclaw-ollama-kf82m    2/2     Running     0%         0        0/s      4d
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 2  dgx-19       0%       openclaw-ollama-kf82m
+GPU 2  node       0%       openclaw-ollama-kf82m
 
 NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/openclaw-ollama   1/1     1            1           40d
@@ -80,14 +80,14 @@ openclaw-ollama-z6n6r    2/2     Running     1%         ?        ?        35s
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       openclaw-ollama-t8j47
-GPU 1  dgx-19       82%      openclaw-ollama-f6q7x
-GPU 2  dgx-19       81%      openclaw-ollama-kf82m
-GPU 3  dgx-19       0%       openclaw-ollama-c8l65
-GPU 4  dgx-19       0%       openclaw-ollama-qjq6w
-GPU 5  dgx-19       87%      openclaw-ollama-ctwlc
-GPU 6  dgx-19       0%       openclaw-ollama-pfxhk
-GPU 7  dgx-19       1%       openclaw-ollama-z6n6r
+GPU 0  node       0%       openclaw-ollama-t8j47
+GPU 1  node       82%      openclaw-ollama-f6q7x
+GPU 2  node       81%      openclaw-ollama-kf82m
+GPU 3  node       0%       openclaw-ollama-c8l65
+GPU 4  node       0%       openclaw-ollama-qjq6w
+GPU 5  node       87%      openclaw-ollama-ctwlc
+GPU 6  node       0%       openclaw-ollama-pfxhk
+GPU 7  node       1%       openclaw-ollama-z6n6r
 
 NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/openclaw-ollama   8/8     8            8           40d
@@ -120,9 +120,9 @@ openclaw-ollama-t8j47    2/2     Running     0%         0        0/s      11m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       openclaw-ollama-t8j47
-GPU 2  dgx-19       0%       openclaw-ollama-kf82m
-GPU 3  dgx-19       0%       openclaw-ollama-c8l65
+GPU 0  node       0%       openclaw-ollama-t8j47
+GPU 2  node       0%       openclaw-ollama-kf82m
+GPU 3  node       0%       openclaw-ollama-c8l65
 
 NAME                              READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/openclaw-ollama   1/1     1            1           40d
@@ -180,4 +180,4 @@ total                              115      0        84169
 
 - Same hops as the other GPU-autoscaling results: `development` profile, in-sandbox `fabric-agent-ctl invoke`, GPU chart metrics-proxy Service `/v1`.
 - Prometheus, DCGM, and Envoy stayed installed. Only the previous pairing's sandboxes and unused GPU Helm releases were removed.
-- Exclusive Ollama. Peak Ready 8 means every GPU on `dgx-19` served this pairing.
+- Exclusive Ollama. Peak Ready 8 means every GPU on the DGX B200 served this pairing.

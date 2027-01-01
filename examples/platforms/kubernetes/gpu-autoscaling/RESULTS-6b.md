@@ -5,7 +5,7 @@
 
 # Hermes + vLLM results
 
-One GPU-utilization 6b run on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
+One GPU-utilization 6b run on an NVIDIA DGX B200 with eight allocatable GPUs.
 Previous pairing sandboxes and unused GPU Helm releases were uninstalled first, so this pairing started with a free node.
 
 Helm release `nemoclaw-gpu-vllm` only. Ten Hermes sandboxes in `nemoclaw-v1-gpu-autoscaling`. Default 1-GPU Nano chart.
@@ -48,7 +48,7 @@ hermes-vllm-nb4nj        2/2     Running     40%        ?        ?        2m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 3  dgx-19       0%       hermes-vllm-nb4nj
+GPU 3  node       0%       hermes-vllm-nb4nj
 
 NAME                          READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/hermes-vllm   1/1     1            1           2m8s
@@ -80,14 +80,14 @@ hermes-vllm-wwgfm        2/2     Running     54%        6687     120/s    2m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       hermes-vllm-t4rjj
-GPU 1  dgx-19       0%       hermes-vllm-77k8s
-GPU 2  dgx-19       0%       hermes-vllm-fvnxx
-GPU 3  dgx-19       0%       hermes-vllm-nb4nj
-GPU 4  dgx-19       0%       hermes-vllm-wwgfm
-GPU 5  dgx-19       97%      hermes-vllm-hlbgw
-GPU 6  dgx-19       6%       hermes-vllm-sxkgj
-GPU 7  dgx-19       0%       hermes-vllm-hq9x7
+GPU 0  node       0%       hermes-vllm-t4rjj
+GPU 1  node       0%       hermes-vllm-77k8s
+GPU 2  node       0%       hermes-vllm-fvnxx
+GPU 3  node       0%       hermes-vllm-nb4nj
+GPU 4  node       0%       hermes-vllm-wwgfm
+GPU 5  node       97%      hermes-vllm-hlbgw
+GPU 6  node       6%       hermes-vllm-sxkgj
+GPU 7  node       0%       hermes-vllm-hq9x7
 
 NAME                          READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/hermes-vllm   8/8     8            8           17m
@@ -120,9 +120,9 @@ hermes-vllm-nb4nj        2/2     Running     0%         0        0/s      22m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 1  dgx-19       0%       hermes-vllm-77k8s
-GPU 2  dgx-19       0%       hermes-vllm-fvnxx
-GPU 3  dgx-19       0%       hermes-vllm-nb4nj
+GPU 1  node       0%       hermes-vllm-77k8s
+GPU 2  node       0%       hermes-vllm-fvnxx
+GPU 3  node       0%       hermes-vllm-nb4nj
 
 NAME                          READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/hermes-vllm   1/1     1            1           22m
@@ -184,5 +184,5 @@ total                              743   1854       118249
 
 - Same hops as the other GPU-autoscaling results: `development` profile, in-sandbox `fabric-agent-ctl invoke`, GPU chart metrics-proxy Service `/v1`.
 - Prometheus, DCGM, and Envoy stayed installed. Only the previous pairing's sandboxes and unused GPU Helm releases were removed.
-- Exclusive vLLM. Peak Ready 8 means every GPU on `dgx-19` served this pairing.
+- Exclusive vLLM. Peak Ready 8 means every GPU on the DGX B200 served this pairing.
 - Some Hermes sandboxes returned `session_recovery_required` under sustained load; those rows show errors in the client table.

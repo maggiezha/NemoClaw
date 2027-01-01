@@ -5,7 +5,7 @@
 
 # Deep Agents + NIM results
 
-One GPU-utilization 6c run on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
+One GPU-utilization 6c run on an NVIDIA DGX B200 with eight allocatable GPUs.
 Previous pairing sandboxes and unused GPU Helm releases were uninstalled first, so this pairing started with a free node.
 
 Helm release `nemoclaw-gpu-nim` only. Ten Deep Agents sandboxes in `nemoclaw-v1-gpu-autoscaling-dagent`.
@@ -48,7 +48,7 @@ deepagents-nim-b2rr5     2/2     Running     23%        ?        ?        4m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 3  dgx-19       0%       deepagents-nim-b2rr5
+GPU 3  node       0%       deepagents-nim-b2rr5
 
 NAME                             READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/deepagents-nim   1/1     1            1           4m47s
@@ -80,14 +80,14 @@ deepagents-nim-v6v8w     2/2     Running     99%        ?        ?        3m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       deepagents-nim-6xmt6
-GPU 1  dgx-19       0%       deepagents-nim-rlmx2
-GPU 2  dgx-19       0%       deepagents-nim-m5r56
-GPU 3  dgx-19       100%     deepagents-nim-b2rr5
-GPU 4  dgx-19       0%       deepagents-nim-8m5g8
-GPU 5  dgx-19       0%       deepagents-nim-d5sh7
-GPU 6  dgx-19       0%       deepagents-nim-rknwn
-GPU 7  dgx-19       0%       deepagents-nim-v6v8w
+GPU 0  node       0%       deepagents-nim-6xmt6
+GPU 1  node       0%       deepagents-nim-rlmx2
+GPU 2  node       0%       deepagents-nim-m5r56
+GPU 3  node       100%     deepagents-nim-b2rr5
+GPU 4  node       0%       deepagents-nim-8m5g8
+GPU 5  node       0%       deepagents-nim-d5sh7
+GPU 6  node       0%       deepagents-nim-rknwn
+GPU 7  node       0%       deepagents-nim-v6v8w
 
 NAME                             READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/deepagents-nim   8/8     8            8           13m
@@ -120,9 +120,9 @@ deepagents-nim-rlmx2     2/2     Running     0%         ?        ?        9m
 
 GPUs
 GPU    NODE         UTIL     NAME
-GPU 0  dgx-19       0%       deepagents-nim-6xmt6
-GPU 1  dgx-19       0%       deepagents-nim-rlmx2
-GPU 3  dgx-19       0%       deepagents-nim-b2rr5
+GPU 0  node       0%       deepagents-nim-6xmt6
+GPU 1  node       0%       deepagents-nim-rlmx2
+GPU 3  node       0%       deepagents-nim-b2rr5
 
 NAME                             READY   UP-TO-DATE   AVAILABLE   AGE
 deployment.apps/deepagents-nim   1/1     1            1           17m
@@ -188,5 +188,5 @@ total                             1171      1      1019211
 
 - Same hops as the other GPU-autoscaling results: `development` profile, in-sandbox `fabric-agent-ctl invoke`, GPU chart metrics-proxy Service `/v1`.
 - Prometheus, DCGM, and Envoy stayed installed. Only the previous pairing's sandboxes and unused GPU Helm releases were removed.
-- Exclusive NIM. Peak Ready 8 means every GPU on `dgx-19` served this pairing.
+- Exclusive NIM. Peak Ready 8 means every GPU on the DGX B200 served this pairing.
 - NIM used existing Secrets `nim-ngc-key` and `ngc-registry`.
