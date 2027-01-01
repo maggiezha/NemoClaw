@@ -5,7 +5,7 @@
 
 # Large models across GPUs results
 
-Two sequential 6b Hermes + vLLM runs on one NVIDIA DGX B200 (`dgx-19`, eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`) on December 15, 2026.
+Two sequential 6b Hermes + vLLM runs on one NVIDIA DGX B200 (`dgx-19`, eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
 Ten Hermes sandboxes (`user-0000` through `user-0009`) in `nemoclaw-v1-gpu-autoscaling` were already Running from a prior 6b apply.
 Each run `eval`'d [`scale-across-gpus.sh`](scripts/scale-across-gpus.sh) for that named model, then `install-hpa.sh` wrote `GPU_PER_POD` onto the vLLM pod GPU request and `MAX_REPLICAS` onto HPA `spec.maxReplicas`.
 The GPU-utilization client (`client-hermes.sh`) sent chats until every max replica was Ready, held 60 s, and waited for scale-down to one replica.

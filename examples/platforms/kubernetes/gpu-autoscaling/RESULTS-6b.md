@@ -5,7 +5,7 @@
 
 # Hermes + vLLM results
 
-One GPU-utilization 6b run on 23 December 2026 on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
+One GPU-utilization 6b run on NVIDIA DGX B200 `dgx-19` (eight allocatable GPUs, `NEMOCLAW_TARGET_NODE=dgx-19`).
 Previous pairing sandboxes and unused GPU Helm releases were uninstalled first, so this pairing started with a free node.
 
 Helm release `nemoclaw-gpu-vllm` only. Ten Hermes sandboxes in `nemoclaw-v1-gpu-autoscaling`. Default 1-GPU Nano chart.
